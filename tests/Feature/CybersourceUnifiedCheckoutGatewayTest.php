@@ -284,6 +284,25 @@ it('captures an authorization against the transaction id', function (): void {
         ->and($http->lastRequest()?->url)->toBe('https://apitest.cybersource.com/pts/v2/payments/txn_1/captures');
 });
 
+it('reads a capture CyberSource accepted for settlement as captured', function (string $status): void {
+    [$gateway, $http] = gatewayWithFakeHttp();
+    $http->queueJson([
+        'id' => '7000000000000000005',
+        'status' => $status,
+        'reconciliationId' => 'recon_5',
+        'clientReferenceInformation' => ['code' => 'ORD-5'],
+        'orderInformation' => ['amountDetails' => ['totalAmount' => '25.99', 'currency' => 'USD']],
+    ], 201);
+
+    $result = $gateway->capture(new CaptureRequest(transactionId: 'txn_1', money: Money::minor(2599, 'USD'), orderReference: 'ORD-5'));
+
+    expect($result->status)->toBe(PaymentStatus::Captured)
+        ->and($result->success)->toBeTrue()
+        ->and($result->outcomeUnknown)->toBeFalse()
+        ->and($result->transactionId)->toBe('7000000000000000005')
+        ->and($result->raw['status'])->toBe($status);
+})->with(['submitted for settlement' => 'PENDING', 'sent at once by online capture' => 'TRANSMITTED']);
+
 it('refunds a captured payment', function (): void {
     [$gateway, $http] = gatewayWithFakeHttp();
     $http->queueJson(['id' => 'ref_1', 'status' => 'PENDING']);

@@ -224,6 +224,7 @@ Every class, interface, enum, and trait in `hyprpay/payments`, grouped by namesp
 
 - **`CybersourceClient`** _class_ — Low-level HTTP client for the CyberSource REST API.
 - **`CybersourceUnifiedCheckoutGateway`** _class_ — CyberSource Unified Checkout payment gateway adapter.
+- **`UnknownOutcome`** _class_: Tells a CyberSource call whose outcome is unknown apart from one that was refused.
 
 ## `Infrastructure\Gateway\CybersourceUnifiedCheckout\Concerns`
 
@@ -244,6 +245,7 @@ Every class, interface, enum, and trait in `hyprpay/payments`, grouped by namesp
 - **`AccountValidationPayload`** _class_ — Builds the Visa Bank Account Validation Service (BAVS) request body.
 - **`BinLookupPayload`** _class_ — Builds the CyberSource BIN Lookup request body.
 - **`CaptureContextPayload`** _class_ — Builds the CyberSource Unified Checkout capture-context request body.
+- **`ConsumerAuthentication`** _class_: Builds a payment's consumerAuthenticationInformation block from a 3-D Secure result.
 - **`CapturePayload`** _class_ — Builds the CyberSource capture request body.
 - **`ClientReference`** _class_ — Derives the CyberSource clientReferenceInformation.code correlation value.
 - **`CreditPayload`** _class_ — Builds the CyberSource standalone-credit request body.
@@ -407,11 +409,13 @@ Every class, interface, enum, and trait in `hyprpay/payments`, grouped by namesp
 
 ## `Infrastructure\Http`
 
+- **`DuplicateAnswer`** _class_: Reads an answer that says the request duplicates one the server has already seen.
 - **`FakeHttpClient`** _class_ — In-memory test double implementing the {@see HttpClient} port.
 - **`LaravelHttpClient`** _class_ — Adapter that fulfils the {@see HttpClient} port using Laravel's HTTP client.
 - **`LoggingHttpClient`** _class_ — HttpClient decorator that logs request/response metadata via a PSR-3 logger.
 - **`RateLimitingHttpClient`** _class_ — HttpClient decorator that throttles outbound requests with a token bucket.
 - **`RetryingHttpClient`** _class_ — HttpClient decorator that retries transient failures with exponential backoff.
+- **`TransportFailure`** _class_: Reads a failure the HTTP transport threw instead of returning a response.
 
 ## `Infrastructure\Support`
 

@@ -99,6 +99,51 @@ final readonly class PaymentActivityRecord
     }
 
     /**
+     * Whether the operation succeeded with a successful outcome, the reading the dashboard's success counts use.
+     *
+     * Both must hold: the operation reported success, and its status is one that does not decline
+     * or fail. The status alone is not enough. A call whose outcome the gateway did not give is
+     * Pending, which {@see PaymentStatus::isSuccessful()} counts as successful, but it did not
+     * succeed. Nor does a record with no status (a vaulted card, a checkout session), or a webhook
+     * whose signature did not verify.
+     *
+     * Successful is not paid. A step that did what it was asked without taking money (a 3-D Secure
+     * leg, a redirect charge still waiting on the payer, a refund, a void) is successful here, but
+     * only {@see isPaid()} decides whether an order was paid.
+     */
+    public function isSuccessful(): bool
+    {
+        return $this->success === true && $this->status?->isSuccessful() === true;
+    }
+
+    /**
+     * Whether the operation took the payer's money, the reading that marks an order paid.
+     *
+     * Both must hold: the operation reported success, and its status is Authorized or Captured,
+     * the two that leave the funds held or taken for the merchant. Pending never counts, whatever
+     * `success` says: it is a step still in flight (a 3-D Secure leg, a redirect charge waiting on
+     * the payer), a webhook reporting that the payment has not completed, or a call whose outcome
+     * the gateway did not give. A refund, void or reversal gives money back or releases a hold, so
+     * it never marks an order paid. Nor does a webhook whose signature did not verify, which
+     * reports `success` false.
+     *
+     * The package's database store reads it only from a charge or a capture. A verified webhook
+     * reporting a payment Authorized or Captured is paid here, but the store records that money
+     * from the charge or capture the webhook reports, never from the webhook itself.
+     *
+     * A hold that is still under review counts as paid. CyberSource answers an authorization that
+     * Decision Manager held for review with `AUTHORIZED_PENDING_REVIEW`, which the driver maps to
+     * Authorized with `success` true: the funds are held, but the review may still reject the
+     * payment. Read the raw status to tell such a hold apart, for example with the CyberSource
+     * driver's `CybersourceTransactionStatus::isReviewOrIncomplete()`.
+     */
+    public function isPaid(): bool
+    {
+        return $this->success === true
+            && in_array($this->status, [PaymentStatus::Authorized, PaymentStatus::Captured], true);
+    }
+
+    /**
      * Serialise the record to a primitive array for cache storage.
      *
      * @return array<string, mixed>

@@ -10,6 +10,7 @@ use Hyprpay\Payments\Domain\Http\HttpRequest;
 use Hyprpay\Payments\Domain\Http\HttpResponse;
 use Hyprpay\Payments\Domain\ValueObject\GatewayCredentials;
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\Concerns\SignsCybersourceRequests;
+use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\Enums\CybersourceEndpoint;
 use JsonException;
 
 /**
@@ -189,6 +190,8 @@ final readonly class CybersourceClient
      * header. CyberSource does not require this header to be part of the signed
      * header set, so it is attached after signing.
      *
+     * Whether the request may be sent again is decided by {@see replayable()}.
+     *
      * @param  string|null  $payload  Raw request body, or null for bodyless (GET/DELETE) requests.
      * @param  string|null  $idempotencyKey  Optional idempotency key for safe retries.
      * @param  string|null  $accept  Accept header override for a non-JSON response (a report file).
@@ -210,18 +213,55 @@ final readonly class CybersourceClient
 
         $url = sprintf('https://%s%s', $this->credentials->host, $path);
 
-        return $this->http->send(new HttpRequest($method, $url, $headers, $payload));
+        return $this->http->send(new HttpRequest(
+            $method,
+            $url,
+            $headers,
+            $payload,
+            replayable: $this->replayable($method, $path, $idempotencyKey),
+        ));
+    }
+
+    /**
+     * Whether a transport decorator may send the request again after it may have reached CyberSource.
+     *
+     * Only a POST or PATCH to an endpoint that moves money ({@see CybersourceEndpoint::movesMoney()})
+     * and that carries no idempotency key is not replayable: CyberSource has nothing to deduplicate
+     * it by, so a retry after a lost answer or a 5xx could repeat a charge, a capture or a refund.
+     * A keyed call is deduplicated by CyberSource. GET, PUT and DELETE are idempotent by
+     * definition. A POST that only reads (a transaction search, a capture context, a BIN lookup,
+     * a 3-D Secure step) moves nothing, so retrying it is safe.
+     *
+     * @param  string  $method  HTTP verb of the request.
+     * @param  string  $path  Request path, with or without a query string.
+     * @param  string|null  $idempotencyKey  Idempotency key the request carries, if any.
+     */
+    private function replayable(string $method, string $path, ?string $idempotencyKey): bool
+    {
+        return filled($idempotencyKey)
+            || ! in_array($method, ['POST', 'PATCH'], true)
+            || ! CybersourceEndpoint::movesMoneyAt($path);
     }
 
     /**
      * Throws a GatewayRequestException carrying the context label when the
      * response reports a non-successful HTTP status.
+     *
+     * A 401 or 403 is CyberSource refusing the merchant's own credentials or permissions, so it
+     * is raised through {@see GatewayRequestException::merchantCredentialsRejected()}, whose
+     * message says so, rather than read as a fault in the request.
      */
     private function ensureOk(HttpResponse $response, string $context): void
     {
-        if ($response->failed()) {
-            throw GatewayRequestException::fromResponse($response, $context);
+        if ($response->ok()) {
+            return;
         }
+
+        $exception = GatewayRequestException::fromResponse($response, $context);
+
+        throw $exception->isMerchantCredentialFailure()
+            ? GatewayRequestException::merchantCredentialsRejected($response, $context)
+            : $exception;
     }
 
     /**

@@ -647,7 +647,12 @@
          <code>reason</code> code to localise your own copy, and keep the bank&#39;s own response for
          your logs and for support to quote back.</p>
       <div class="code">
-<pre><code><span class="k">if</span> (! <span class="v">$result</span>-&gt;success) {
+<pre><code><span class="k">if</span> (<span class="v">$result</span>-&gt;outcomeUnknown) {
+    <span class="c">// Not a decline: the charge may have gone through. Hold the order as pending and</span>
+    <span class="c">// reconcile it before you show an error or let the shopper pay again.</span>
+}
+
+<span class="k">if</span> (! <span class="v">$result</span>-&gt;success &amp;&amp; ! <span class="v">$result</span>-&gt;outcomeUnknown) {
     <span class="v">$decline</span> = <span class="t">DeclineClassifier</span>::<span class="fn">fromResult</span>(<span class="v">$result</span>);
 
     <span class="c">// What to show and what to do</span>
@@ -2196,10 +2201,14 @@
       </div>
 
       <h3>Retries and money</h3>
-      <p>A retry is a second attempt at a request that may already have been received. That is safe
-         here because every write carries an idempotency key and the payload builders are
-         deterministic — no <code>uniqid()</code>, no timestamps — so the same inputs produce a
-         byte-identical request the gateway can deduplicate.</p>
+      <p>A retry is a second attempt at a request that may already have been received. The payload
+         builders are deterministic (no <code>uniqid()</code>, no timestamps), so the same inputs
+         produce a byte-identical request. A retry is safe when the gateway can deduplicate that
+         request, by an idempotency key or by another reference it deduplicates on, such as the
+         order reference. Not every call carries one. CyberSource marks a call that moves money and
+         has no key as not replayable: it is sent once, and retried only when the connection
+         provably never opened. A keyless call its driver does not mark, such as a Tamara capture or
+         refund, is retried like any other, with nothing for the gateway to deduplicate it by.</p>
       <p>But CyberSource's deduplication window is bounded. A retry seconds later is caught by the
          key; one hours later is not. For anything spaced beyond the immediate,
          <code>findSuccessfulTransactionByReference()</code> before re-charging, and set a
@@ -2225,7 +2234,7 @@
  * default                       string  Gateway used when make() is called without one.  (GATEWAY_DEFAULT)
  *
  * http.timeout                  int     Per-request timeout, seconds.                     (GATEWAY_HTTP_TIMEOUT = 30)
- * http.retries                  int     Retries for transient failures (408/429/5xx).     (GATEWAY_HTTP_RETRIES = 2)
+ * http.retries                  int     Retries on HTTP 408, 429, 500, 502, 503, 504.     (GATEWAY_HTTP_RETRIES = 2)
  * http.retry_base_delay_ms      int     Base backoff in ms, doubled per retry.            (GATEWAY_HTTP_RETRY_BASE_MS = 200)
  * http.logging                  bool    Log HTTP request/response metadata — no bodies.   (GATEWAY_HTTP_LOGGING = false)
  * http.rate_limit               bool    Token-bucket throttle for outbound requests.      (GATEWAY_HTTP_RATE_LIMIT = false)

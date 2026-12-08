@@ -103,7 +103,9 @@ model. Treat money-moving tools as privileged actions:
   and rate limits. Turn on the SDK's audit trail (`gateway.events.log`) and operation logging
   (`gateway.logging.operations`) so every tool-driven call is recorded.
 - **Idempotency.** Pass a stable `idempotency_key`/`order_reference`; a retried tool call then
-  deduplicates at the gateway instead of double-charging.
+  deduplicates at a gateway that takes a key or deduplicates by that reference. Not every
+  gateway or call does: see the retry section of the gateways guide before retrying a tool call
+  whose outcome is unknown.
 
 ## Tool catalogue
 

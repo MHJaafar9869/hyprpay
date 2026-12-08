@@ -49,13 +49,14 @@ Method:
 | `$orderReference` | `?string` | `null` | Merchant order/reference for reconciliation |
 | `$billTo` | `?BillingAddress` | `null` | Billing address for the payer |
 | `$customer` | `?Customer` | `null` | Customer identity to associate |
-| `$consumerAuthentication` | `array<string,mixed>` | `[]` | 3DS cryptogram fields (cavv, eci, xid, …) when authenticated |
-| `$commerceIndicator` | `?string` | `null` | Commerce indicator overriding the default transaction type |
+| `$consumerAuthentication` | `array<string,mixed>` | `[]` | Unverified 3DS cryptogram fields (cavv, eci, xid, …), forwarded as given; ignored when `$payerAuthResult` is set. Never fill it from browser input |
+| `$commerceIndicator` | `?string` | `null` | Commerce indicator overriding the default transaction type. When unset and `$payerAuthResult` is given, the result's `indicator` (else its `ecommerceIndicator`) is sent |
 | `$deviceFingerprintId` | `?string` | `null` | Device fingerprint session id for fraud screening |
 | `$idempotencyKey` | `?string` | `null` | Idempotency key; defaults to the order reference when omitted |
 | `$dcc` | `?DccQuote` | `null` | DCC quote to bill the cardholder in their currency; set `money` to the quote's converted amount |
 | `$useRawFingerprintSessionId` | `bool` | `false` | When true, CyberSource uses the fingerprint session id exactly as sent (no merchant-prefixed lookup) |
 | `$installment` | `?Installment` | `null` | Issuer-funded installment plan to split the charge across (maps to `processingInformation.installment`) |
+| `$payerAuthResult` | `?PayerAuthResult` | `null` | Verified 3DS proof: the result this server got from `enrollPayerAuth`/`validatePayerAuth` for the same transient token. The charge throws `PaymentVerificationException` before any HTTP call when the token does not match, or when the result is not proof (`success` false, `requiresChallenge()`, or a `status` other than `AUTHENTICATION_SUCCESSFUL`), and the 3DS fields are built from this result alone |
 
 ### StoredCredentialChargeRequest
 `Hyprpay\Payments\Domain\Command\StoredCredentialChargeRequest` — charges a previously vaulted instrument (stored credential) for merchant- or customer-initiated transactions.
@@ -418,7 +419,7 @@ The poll/report operations take no DTO — `getAccountUpdaterBatchStatus(string 
 | `$additionalAmount` | `Money` | — | Amount to **add** — not the new total |
 | `$reason` | `?string` | `null` | Why the amount increased, for the processor's records |
 | `$orderReference` | `?string` | `null` | Merchant order/reference number |
-| `$idempotencyKey` | `?string` | `null` | So a retried increment is not applied twice |
+| `$idempotencyKey` | `?string` | `null` | So a retried increment is not applied twice. One per increment; no default, so without it the increment is sent once |
 
 ### CreditRequest
 `Hyprpay\Payments\Domain\Command\CreditRequest` — pushes money to a card with **no original transaction behind it** (`POST /pts/v2/credits`). Distinct from `RefundRequest`, which returns part of a specific captured payment and is bounded by it. A credit is bounded by nothing — no amount cap, no sale to tie it to — which is why processors watch them and why it belongs behind payout-grade authorisation.
@@ -432,7 +433,7 @@ The poll/report operations take no DTO — `getAccountUpdaterBatchStatus(string 
 | `$orderReference` | `?string` | `null` | Merchant order/reference number |
 | `$billTo` | `?BillingAddress` | `null` | Billing address, when the processor requires one |
 | `$merchantTransactionId` | `?string` | `null` | So a credit whose reply is lost can still be reversed |
-| `$idempotencyKey` | `?string` | `null` | So a retried credit does not pay out twice |
+| `$idempotencyKey` | `?string` | `null` | So a retried credit does not pay out twice. Defaults to `credit:` followed by the order reference; two credits on one order need a key each |
 
 ### TimeoutVoidRequest
 `Hyprpay\Payments\Domain\Command\TimeoutVoidRequest` — cancels a payment, capture, refund, or credit **whose reply never arrived** (`POST /pts/v2/voids`, or `/pts/v2/reversals` for an authorization). Takes no resource id, because the response that would have carried one never came; it matches on the merchant transaction id from the original request instead.
@@ -441,7 +442,7 @@ The poll/report operations take no DTO — `getAccountUpdaterBatchStatus(string 
 |---|---|---|---|
 | `$merchantTransactionId` | `string` | — | The id sent as `clientReferenceInformation.transactionId` on the original request |
 | `$orderReference` | `?string` | `null` | Merchant order/reference number |
-| `$idempotencyKey` | `?string` | `null` | So a retried void is not applied twice |
+| `$idempotencyKey` | `?string` | `null` | So a retried void is not applied twice. Defaults to `timeout-void:` or `timeout-reversal:` followed by the merchant transaction id |
 
 **It only works if that id was sent in the first place.** `ChargeRequest`, `CaptureRequest`, `RefundRequest`, and `CreditRequest` all gained a `$merchantTransactionId` for this; it cannot be supplied retrospectively.
 

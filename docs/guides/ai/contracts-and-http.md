@@ -25,7 +25,7 @@ The remaining ports (`HttpClient`, `CredentialResolver`, `EventDispatcher`), the
 
 - `final readonly class HttpRequest` — immutable description of an outbound HTTP request passed to the `HttpClient` port.
 - Constructor:
-  - `__construct(public string $method, public string $url, public array $headers = [], public ?string $body = null)` — `$method` = HTTP verb; `$url` fully-qualified; `$headers` is `array<string, string>`; `$body` raw or `null`.
+  - `__construct(public string $method, public string $url, public array $headers = [], public ?string $body = null, public bool $replayable = true)`: `$method` = HTTP verb; `$url` fully-qualified; `$headers` is `array<string, string>`; `$body` raw or `null`; `$replayable` false marks a non-idempotent call with no idempotency key, which `RetryingHttpClient` never re-sends once it may have reached the gateway.
 - Methods:
   - `header(string $name): ?string` — return a request header value, or `null` when unset.
   - `hasBody(): bool` — whether the request carries a body (`$body !== null`).
@@ -55,7 +55,7 @@ RetryingHttpClient → LoggingHttpClient → RateLimitingHttpClient → LaravelH
 - `final readonly class LaravelHttpClient implements HttpClient` — adapter fulfilling `HttpClient` via Laravel's HTTP client. Translates `HttpRequest` into a call on Illuminate's HTTP factory and maps the result back.
 - Constructor:
   - `__construct(private Factory $http, private int $timeout = 30)` — `$http` = `Illuminate\Http\Client\Factory`; `$timeout` in seconds, applied to every call.
-- `send(HttpRequest $request): HttpResponse` — applies headers + timeout, attaches body with its content type when present, returns an `HttpResponse` (status, body, normalized headers).
+- `send(HttpRequest $request): HttpResponse`: applies headers + timeout, attaches body with its content type when present, returns an `HttpResponse` (status, body, normalized headers). When the transfer fails after an error response's headers arrived (a timeout while reading the body), Laravel throws `Illuminate\Http\Client\RequestException`; its response is returned as the `HttpResponse` instead, so a stalled `504` reads as a `504`. The same failure on a 2xx response stays a `ConnectionException`.
 - Private helpers: `normalizeHeaders(array $headers): array` (narrows Laravel's loose headers to `array<string, array<int,string>|string>`); `contentType(HttpRequest $request): string` (uses the request `Content-Type` header, else `application/json`).
 
 ### `LoggingHttpClient`
@@ -76,11 +76,11 @@ RetryingHttpClient → LoggingHttpClient → RateLimitingHttpClient → LaravelH
 
 ### `RetryingHttpClient`
 
-- `final readonly class RetryingHttpClient implements HttpClient` — retries transient failures with exponential backoff. Re-sends when the inner client returns a retryable status or throws a configured retryable exception. Safe to replay writes (deterministic requests + idempotency keys → gateway deduplicates). Backoff = `baseDelayMs * 2^(n-1)`; sleeper injectable.
+- `final readonly class RetryingHttpClient implements HttpClient`: retries transient failures with exponential backoff. Re-sends when the inner client returns a retryable status or throws a configured retryable exception. A keyed write is safe to replay (deterministic requests + idempotency keys → gateway deduplicates). A request with `replayable: false` is never re-sent after a response, and after a thrown failure only when `TransportFailure::neverSent()` proves it never left (refused connection, DNS failure). Backoff = `baseDelayMs * 2^(n-1)`; sleeper injectable.
 - Constructor:
   - `__construct(private HttpClient $inner, private int $maxAttempts = 3, private int $baseDelayMs = 200, private array $retryableStatuses = [408, 429, 500, 502, 503, 504], private array $retryableExceptions = [], ?Closure $sleeper = null)` — `$maxAttempts` counts the first try; `$retryableExceptions` is `array<int, class-string<Throwable>>`; `$sleeper` is `Closure(int): void` (microseconds, defaults to `usleep()`).
-- `send(HttpRequest $request): HttpResponse` — loops: on throw, rethrows if attempts exhausted or exception not retryable, else backs off and retries; on response, returns if attempts exhausted or status not retryable, else backs off and retries.
-- Private helpers: `isRetryableStatus(int $status): bool`; `shouldRetryException(Throwable $exception): bool`; `backoff(int $attempt): void`.
+- `send(HttpRequest $request): HttpResponse`: loops. A response with a status that is not retryable is returned as is, except a duplicate answer (`DuplicateAnswer::is()`: `409`, or `400` whose top-level `reason` is CyberSource's `DUPLICATE_REQUEST`), which gives up as below: after an earlier attempt that may have been processed, that earlier attempt is reported instead of the duplicate answer. A duplicate answer to the first attempt is returned as is at this layer; the CyberSource driver then reads it as an unknown outcome (`outcomeUnknown`), since it proves an earlier request under the same key arrived. Any other `4xx` is returned as is. Otherwise it backs off and retries until attempts run out, the request is not replayable, or a thrown failure is not retried; it then gives up and reports the **earliest attempt that may have been processed** (returns its response or rethrows its failure), falling back to the last attempt when none may have. An attempt may have been processed when it threw without `TransportFailure::neverSent()` proof, or was answered `500`, `502` or `504` (`POSSIBLY_PROCESSED_STATUSES`; `408`, `429`, `503` do not count). So a keyed charge whose first attempt timed out after sending and whose retries were refused surfaces the timeout, not the refusal.
+- Private helpers: `isRetryableStatus(int $status): bool`; `isDuplicateAnswer(HttpResponse $response): bool`; `shouldRetryException(HttpRequest $request, Throwable $exception): bool`; `giveUp(HttpResponse|Throwable|null $possiblyProcessed, HttpResponse|Throwable $last): HttpResponse`; `backoff(int $attempt): void`.
 
 ### `FakeHttpClient` (test double)
 

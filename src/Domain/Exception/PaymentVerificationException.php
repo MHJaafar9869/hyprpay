@@ -4,17 +4,50 @@ declare(strict_types=1);
 
 namespace Hyprpay\Payments\Domain\Exception;
 
+use Hyprpay\Payments\Domain\Command\ChargeRequest;
+use Hyprpay\Payments\Domain\Result\PayerAuthResult;
+
 /**
- * Thrown when a client-supplied orchestrated-payment result JWT cannot be trusted.
+ * Thrown when a proof offered for a payment cannot be trusted.
  *
  * Raised while confirming a Unified Checkout v1 (autoProcessing / completeMandate)
  * payment: the signed result JWT must cryptographically verify against the public key
  * from the capture context and match the order it was minted for. Any failure — a
  * missing verification key, a bad or expired signature, or an issuer/order/amount
  * mismatch — surfaces as this exception so the result is rejected rather than trusted.
+ *
+ * Also raised, before any call to the gateway, when a charge offers a 3-D Secure
+ * {@see PayerAuthResult} that was not obtained for its own transient token, or that does not
+ * prove the payer was authenticated (see {@see ChargeRequest::$payerAuthResult}).
  */
 final class PaymentVerificationException extends GatewayException
 {
+    /**
+     * Build the exception for a 3-D Secure result offered with a transient token it was not obtained for.
+     *
+     * Covers a result obtained for another card, a token whose claims were edited, and a result
+     * that records no token at all (a validation sent without the token).
+     */
+    public static function payerAuthTokenMismatch(): self
+    {
+        return new self('The 3-D Secure result was not obtained for the transient token being charged.');
+    }
+
+    /**
+     * Build the exception for a 3-D Secure result that does not prove the payer was authenticated.
+     *
+     * Covers a result whose authentication failed, one whose ECI was only attempted or not
+     * authenticated (both leave {@see PayerAuthResult::$success} false), and an enrolment result
+     * that still waits on a challenge ({@see PayerAuthResult::requiresChallenge()}, or any
+     * {@see PayerAuthResult::$status} other than `AUTHENTICATION_SUCCESSFUL`, such as a
+     * `PENDING_AUTHENTICATION` that carries no step-up URL): only the validation that follows the
+     * challenge can prove it.
+     */
+    public static function payerAuthNotAuthenticated(): self
+    {
+        return new self('The 3-D Secure result does not prove the payer was authenticated: the authentication failed, was not fully authenticated, or still waits on a challenge.');
+    }
+
     /**
      * Build the exception for a capture context that carries no usable verification key.
      *
