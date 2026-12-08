@@ -24,6 +24,7 @@ use Illuminate\Events\Dispatcher;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Router;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Facade;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -478,6 +479,34 @@ it('replays a charge made in time to a pay call with the expired token, and refu
         ->and($replay->headers->get('Access-Control-Allow-Origin'))->toBe('https://shop.example.com')
         ->and($enroll->getStatusCode())->toBe(401)
         ->and(hostedFieldsJson($enroll)['code'])->toBe('session_expired')
+        ->and(hostedFieldsChargeCount($http))->toBe(1);
+});
+
+it("answers the preflight of an expired session's page, so the browser can reach the replay of its outcome", function (): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $http, requirePayerAuth: false);
+    $http->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+    $card = fakeJwt(['jti' => 'card-1']);
+    $preflight = ['Origin' => 'https://shop.example.com', 'Access-Control-Request-Method' => 'POST'];
+
+    callHostedFields($router, 'POST', '/pay', ['transient_token' => $card], ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"]);
+
+    try {
+        Carbon::setTestNow(Carbon::now()->addSeconds(1800 + 60));
+        $afterExpiry = callHostedFields($router, 'OPTIONS', '/pay', headers: $preflight);
+        $replay = callHostedFields($router, 'POST', '/pay', ['transient_token' => $card], ['Origin' => 'https://shop.example.com', 'Authorization' => 'Bearer '.expiredHostedFieldsToken($token)]);
+        Carbon::setTestNow(Carbon::now()->addSeconds(86400));
+        $afterADay = callHostedFields($router, 'OPTIONS', '/pay', headers: $preflight);
+    } finally {
+        Carbon::setTestNow();
+    }
+
+    expect($afterExpiry->getStatusCode())->toBe(204)
+        ->and($afterExpiry->headers->get('Access-Control-Allow-Origin'))->toBe('https://shop.example.com')
+        ->and($replay->getStatusCode())->toBe(200)
+        ->and(hostedFieldsJson($replay)['data'])->toMatchArray(['status' => 'authorized', 'transaction_id' => 'txn-1'])
+        ->and($afterADay->getStatusCode())->toBe(403)
         ->and(hostedFieldsChargeCount($http))->toBe(1);
 });
 

@@ -264,6 +264,25 @@ it('starts a session bound to the page origin and signs it into a client token',
         ->and($checkout->allowsOrigin('https://evil.example.com'))->toBeFalse();
 });
 
+it('keeps the origin allowed for preflight as long as a session can still be called, and never shortens it', function (): void {
+    $http = (new FakeHttpClient)->queueBody(microformContext())->queueBody(microformContext())->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+    $cache = new Repository(new ArrayStore);
+    $factory = new PaymentGatewayFactory($http, recordingResolver(testCredentials()));
+    $originKey = 'hyprpay:hosted-fields:origin:'.hash('sha256', 'https://shop.example.com');
+    $request = new HostedFieldsSessionRequest('ORDER-1', Money::minor(25000, 'USD'), 'https://shop.example.com');
+    $session = hostedFieldsSession(['id' => 'session-2', 'requirePayerAuth' => false, 'expiresAt' => new DateTimeImmutable('+2 days')]);
+
+    $first = (new HostedFieldsCheckout($factory, new HostedFieldsTokens('test-secret'), $cache, ttlSeconds: 3600))->start($request);
+    $afterFirst = $cache->get($originKey);
+    (new HostedFieldsCheckout($factory, new HostedFieldsTokens('test-secret'), $cache, ttlSeconds: 60))->start($request);
+    $afterShorter = $cache->get($originKey);
+    (new HostedFieldsCheckout($factory, new HostedFieldsTokens('test-secret'), $cache))->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect($afterFirst)->toBe($first->session->expiresAt->getTimestamp() + 86400)
+        ->and($afterShorter)->toBe($afterFirst)
+        ->and($cache->get($originKey))->toBeGreaterThanOrEqual($session->expiresAt->getTimestamp());
+});
+
 it('gives every session its own id', function (): void {
     $http = (new FakeHttpClient)->queueBody(microformContext())->queueBody(microformContext());
     $checkout = hostedFieldsCheckout($http);

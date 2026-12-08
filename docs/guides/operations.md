@@ -413,7 +413,10 @@ the session was live; with no stored answer it is refused with `session_expired`
 
 The routes answer CORS themselves, for one origin at a time: a successful call lets the
 session's origin read the answer, and a preflight (which carries no token) is answered only for
-an origin that a live session was started for. A `session_expired` refusal is readable by the
+an origin a session was started for. That lasts for the session's lifetime and a day after it,
+and for as long as a stored pay outcome is kept, so a browser can still reach the replay of an
+expired session's outcome, or read `session_expired`. The client token and the `Origin` check
+on the call itself stay the real gate. A `session_expired` refusal is readable by the
 session's own origin, so the page can tell it from a network error. Keep the prefix out of your application's own
 `config/cors.php` paths so the two do not overlap. The host middleware defaults to
 `throttle:60,1`; never add the `web` group, whose session and CSRF checks would refuse these

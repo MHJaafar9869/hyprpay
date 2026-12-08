@@ -126,7 +126,7 @@ final readonly class HostedFieldsCheckout
     /**
      * @param  PaymentGatewayFactory  $gateways  Builds the drivers the payment runs on.
      * @param  HostedFieldsTokens  $tokens  Signs the session into the client token.
-     * @param  CacheRepository  $cache  Shared cache holding 3-D Secure results, pay outcomes, locks, and the origins with live sessions.
+     * @param  CacheRepository  $cache  Shared cache holding 3-D Secure results, pay outcomes, locks, and the origins whose sessions can still be called.
      * @param  EventDispatcher|null  $events  Dispatcher for the charge's {@see PaymentCharged} and {@see HostedFieldsCharged}, or null to dispatch neither.
      * @param  int  $ttlSeconds  How long a session and its client token stay valid, at most {@see MAX_TTL_SECONDS}.
      * @param  int  $payLockSeconds  How long a charge may hold the session's pay lock: longer than the transport can take to answer, retries included.
@@ -150,8 +150,9 @@ final readonly class HostedFieldsCheckout
      * Called on the merchant's server. The returned client token and capture context go to the
      * page ({@see IssuedHostedFieldsSession::toArray()}); the token is the only credential the
      * browser ever holds, and the merchant's gateway credentials never leave the server. The
-     * origin is also remembered for the session's lifetime so the routes can answer the
-     * browser's CORS preflight, which carries no token, for that origin alone.
+     * origin is also remembered so the routes can answer the browser's CORS preflight, which
+     * carries no token, for that origin alone: for the session's lifetime and a day after it,
+     * and for as long as its pay outcome is kept (see {@see rememberOrigin()}).
      *
      * The session lives for the configured lifetime, cut to {@see MAX_TTL_SECONDS}. Start one
      * only for an order with no pay outcome yet: a new session is a new charge, so an order whose
@@ -186,16 +187,18 @@ final readonly class HostedFieldsCheckout
 
         $captureContext = $this->context($session);
 
-        $this->cache->put($this->originKey($origin), true, $session->expiresAt);
+        $this->rememberOrigin($origin, $session->expiresAt->getTimestamp() + self::OUTCOME_MIN_TTL_SECONDS);
 
         return new IssuedHostedFieldsSession($session, $this->tokens->issue($session), $captureContext);
     }
 
     /**
-     * Whether a live session is bound to this origin, so its CORS preflight may be answered.
+     * Whether a session that can still be called is bound to this origin, so its CORS preflight may be answered.
      *
      * A preflight request carries no client token, so the session cannot be checked; this is
-     * the narrowest answer available: an origin some unexpired session was started for.
+     * the narrowest answer available: an origin some session was started for, while that session
+     * is live or its pay outcome may still be replayed (see {@see rememberOrigin()}). The client
+     * token and the `Origin` check on the call that follows stay the real gate.
      *
      * @param  string|null  $origin  The preflight request's `Origin` header.
      */
@@ -204,6 +207,32 @@ final readonly class HostedFieldsCheckout
         $normalized = HostedFieldsSession::normalizeOrigin($origin);
 
         return $normalized !== null && $this->cache->has($this->originKey($normalized));
+    }
+
+    /**
+     * Keep an origin allowed for CORS preflight until the given time, never for less than it already was.
+     *
+     * A browser sends a preflight before every call to the routes, including a pay call that
+     * replays a stored outcome after the session has expired and a step refused with
+     * `session_expired`. Without an answer to it, the page sees a network error instead. So the
+     * origin is kept for as long as a pay outcome can live: {@see start()} keeps it until the
+     * session expires plus {@see OUTCOME_MIN_TTL_SECONDS}, which covers a charge made at the last
+     * moment, and {@see storeOutcome()} keeps it until the outcome itself expires. The key holds
+     * that time, and a session started later only ever moves it later, so one with a shorter
+     * lifetime never cuts short the time an earlier session's outcome is kept.
+     *
+     * @param  string  $origin  The normalized origin.
+     * @param  int  $until  Unix time until which preflight from the origin is answered.
+     */
+    private function rememberOrigin(string $origin, int $until): void
+    {
+        $key = $this->originKey($origin);
+
+        if (Value::int($this->cache->get($key)) >= $until) {
+            return;
+        }
+
+        $this->cache->put($key, $until, $until - time());
     }
 
     /**
@@ -520,13 +549,15 @@ final readonly class HostedFieldsCheckout
     }
 
     /**
-     * Store a session's pay outcome with the charge events it still owes.
+     * Store a session's pay outcome with the charge events it still owes, and keep its origin allowed as long.
      *
      * @param  bool  $answered  Whether the driver returned the result (rather than raising an error).
      * @param  list<class-string<PaymentEvent>>  $unannounced  The charge events not yet dispatched successfully.
      */
     private function storeOutcome(HostedFieldsSession $session, PaymentResult $result, bool $answered, array $unannounced): void
     {
+        $ttl = $this->outcomeTtl($session);
+
         $this->cache->put($this->key($session, 'outcome'), [
             'success' => $result->success,
             'status' => $result->status->value,
@@ -536,7 +567,8 @@ final readonly class HostedFieldsCheckout
             'outcomeUnknown' => $result->outcomeUnknown,
             'answered' => $answered,
             'unannounced' => $unannounced,
-        ], $this->outcomeTtl($session));
+        ], $ttl);
+        $this->rememberOrigin($session->origin, time() + $ttl);
     }
 
     /**
@@ -1009,7 +1041,7 @@ final readonly class HostedFieldsCheckout
     }
 
     /**
-     * The cache key marking an origin as bound to a live session.
+     * The cache key holding until when an origin may be answered for CORS preflight.
      */
     private function originKey(string $origin): string
     {

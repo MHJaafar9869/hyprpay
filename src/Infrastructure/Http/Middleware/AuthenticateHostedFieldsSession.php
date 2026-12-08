@@ -29,15 +29,19 @@ use Symfony\Component\HttpFoundation\Response;
  * authority.
  *
  * CORS is answered for one origin at a time. A successful call lets the session's origin read
- * the answer. A preflight carries no token, so it is answered only for an origin that a live
- * session was started for, and a refusal is readable only by such an origin, so the page can
- * tell an expired session from a network error.
+ * the answer. A preflight carries no token, so it is answered only for an origin a session was
+ * started for, while that session is live or its pay outcome may still be replayed (until a day
+ * after it expires, at least; see {@see HostedFieldsCheckout::allowsOrigin()}). Every call from
+ * a browser needs that preflight, the replay of an expired session's outcome included. A
+ * refusal is readable only by such an origin, so the page can tell an expired session from a
+ * network error. The client token and the `Origin` check stay the real gate: an answered
+ * preflight lets the browser send the call, not pass it.
  *
  * A correctly signed token whose session has expired, presented from its own origin, is
  * handled apart. On the pay route it is let through, so the checkout can replay the stored
  * outcome of a charge that was made in time (and refuse with `session_expired` when there is
  * none). On every other route it is refused with `session_expired`, readable by the session's
- * origin even when no live session is left for it.
+ * origin even when no session that can still be called is left for it.
  */
 final readonly class AuthenticateHostedFieldsSession
 {
@@ -53,7 +57,7 @@ final readonly class AuthenticateHostedFieldsSession
 
     /**
      * @param  HostedFieldsTokens  $tokens  Verifies the client token and its origin.
-     * @param  HostedFieldsCheckout  $checkout  Knows which origins have live sessions, for preflight.
+     * @param  HostedFieldsCheckout  $checkout  Knows which origins have sessions that can still be called, for preflight.
      */
     public function __construct(
         private HostedFieldsTokens $tokens,
@@ -144,7 +148,7 @@ final readonly class AuthenticateHostedFieldsSession
     }
 
     /**
-     * Allow a preflight from an origin a live session is bound to, and refuse any other.
+     * Allow a preflight from an origin a session that can still be called is bound to, and refuse any other.
      */
     private function preflight(?string $origin): Response
     {
@@ -158,7 +162,7 @@ final readonly class AuthenticateHostedFieldsSession
     }
 
     /**
-     * A refusal, readable by the page only when its origin has a live session.
+     * A refusal, readable by the page only when its origin has a session that can still be called.
      */
     private function refuse(HostedFieldsException $exception, ?string $origin): Response
     {
