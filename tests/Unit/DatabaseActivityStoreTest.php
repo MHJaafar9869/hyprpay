@@ -436,9 +436,11 @@ it('records a hosted fields charge once, however often a failing listener makes 
         $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
     }
 
+    $delivered = $checkout->announceOwed($session);
     $attempts = $connection->table('hyprpay_payment_attempts')->get();
 
-    expect($attempts)->toHaveCount(1)
+    expect($delivered)->toBe(0)
+        ->and($attempts)->toHaveCount(1)
         ->and($attempts[0]->operation)->toBe($operation)
         ->and($attempts[0]->reference)->toBe('session-1')
         ->and($connection->table('hyprpay_payments')->count())->toBe($payments)

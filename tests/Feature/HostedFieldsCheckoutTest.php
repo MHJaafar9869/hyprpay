@@ -614,6 +614,88 @@ it('returns the stored outcome when a HostedFieldsCharged listener throws, and d
         ->and($logger->records[0]['context']['event'])->toBe('HostedFieldsCharged');
 });
 
+it('dispatches an owed charge event again from the server, without a pay call, and says how many went through', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'txn-15', 'status' => 'AUTHORIZED']);
+    $events = hostedFieldsFailingDispatcher(PaymentCharged::class, 1);
+    $checkout = hostedFieldsCheckout($http, $events);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+    $expired = hostedFieldsSession(['requirePayerAuth' => false, 'expiresAt' => new DateTimeImmutable('-1 minute')]);
+
+    $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $sent = $checkout->announceOwed($expired);
+    $again = $checkout->announceOwed($expired);
+
+    expect($sent)->toBe(1)
+        ->and($again)->toBe(0)
+        ->and(hostedFieldsEventCount($events->dispatched, PaymentCharged::class))->toBe(2)
+        ->and(hostedFieldsEventCount($events->dispatched, HostedFieldsCharged::class))->toBe(1)
+        ->and($events->dispatched[2])->toBeInstanceOf(PaymentCharged::class)
+        ->and($events->dispatched[2]->result->transactionId)->toBe('txn-15')
+        ->and($events->dispatched[2]->merchantTransactionId)->toBe('session-1')
+        ->and(chargeCount($http))->toBe(1);
+});
+
+it("keeps a charge event owed and logs it when its listener throws again on the server's call", function (): void {
+    $http = (new FakeHttpClient)->queue(new HttpResponse(504, ''));
+    $events = hostedFieldsFailingDispatcher(HostedFieldsCharged::class, 2);
+    $logger = new MemoryLogger;
+    $checkout = hostedFieldsCheckout($http, $events, logger: $logger);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $failedAgain = $checkout->announceOwed($session);
+    $wentThrough = $checkout->announceOwed($session);
+    $replay = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect($failedAgain)->toBe(0)
+        ->and($wentThrough)->toBe(1)
+        ->and(hostedFieldsEventCount($events->dispatched, HostedFieldsCharged::class))->toBe(3)
+        ->and(hostedFieldsEventCount($events->dispatched, PaymentCharged::class))->toBe(1)
+        ->and($replay->status)->toBe(PaymentStatus::Pending)
+        ->and(array_column($logger->records, 'message'))->toBe(['gateway.hosted_fields.outcome_unknown', 'gateway.hosted_fields.listener_failed', 'gateway.hosted_fields.listener_failed'])
+        ->and(chargeCount($http))->toBe(1);
+});
+
+it('announces nothing from the server for a session with no outcome, or while a pay call holds its lock', function (): void {
+    $checkout = null;
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+    $called = false;
+    $duringPay = null;
+    $events = new class(function () use (&$checkout, &$called, &$duringPay, $session): void {
+        $first = ! $called;
+        $called = true;
+        $duringPay = $first ? $checkout->announceOwed($session) : $duringPay;
+    }) implements EventDispatcher
+    {
+        /**
+         * @var list<PaymentEvent>
+         */
+        public array $dispatched = [];
+
+        /**
+         * @param  Closure(): void  $listener  Runs for every event, as a listener would.
+         */
+        public function __construct(private readonly Closure $listener) {}
+
+        /**
+         * Keep the event, then run the listener.
+         */
+        public function dispatch(PaymentEvent $event): void
+        {
+            $this->dispatched[] = $event;
+            ($this->listener)();
+        }
+    };
+    $checkout = hostedFieldsCheckout((new FakeHttpClient)->queueJson(['id' => 'txn-16', 'status' => 'AUTHORIZED']), $events);
+
+    $beforePay = $checkout->announceOwed($session);
+    $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect($beforePay)->toBe(0)
+        ->and($duringPay)->toBe(0)
+        ->and($events->dispatched)->toHaveCount(2);
+});
+
 it('stores and returns the charge outcome even when the logger itself fails', function (): void {
     $http = (new FakeHttpClient)->queueBody('{"reason":"SERVER_ERROR"}', 502);
     $logger = new class extends AbstractLogger

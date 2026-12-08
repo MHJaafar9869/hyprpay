@@ -23,9 +23,18 @@ use Hyprpay\Payments\Domain\ValueObject\Money;
  * the session id, which the charge carried as its merchant transaction id.
  *
  * It is dispatched only while `gateway.events.enabled` is on, after the outcome is stored. A
- * replayed pay call for the same session does not emit it again, unless a listener threw the
- * last time: the error is logged and the event is dispatched again on the next pay call for the
- * session, until it goes through. A listener must therefore tolerate seeing it twice.
+ * replayed pay call for the same session does not emit it again, unless a listener threw on it.
+ * Then the error is logged and the event stays owed: it is dispatched again on the session's
+ * next pay call, or when the merchant's server calls `HostedFieldsCheckout::announceOwed()`,
+ * until it goes through. Every listener sees it again then, including those that handled it the
+ * first time, so delivery is at least once and a listener must be idempotent (key it on
+ * `sessionId`). The package's own dashboard recorder is: its stores record a repeat of a charge
+ * outcome they already hold only once. The same holds for the {@see PaymentCharged} dispatched
+ * for the same charge.
+ *
+ * An owed event is kept with the stored outcome, until the session expires and for at least a
+ * day. One still owed after that is never dispatched, so reconciliation by the order reference
+ * (or the gateway's webhooks) is the backstop.
  */
 final readonly class HostedFieldsCharged implements PaymentEvent
 {

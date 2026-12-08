@@ -151,7 +151,8 @@ final readonly class PaymentActivityRecord
      *
      * An event announcing a charge can reach the recorder more than once for the same charge:
      * the hosted fields checkout dispatches {@see PaymentCharged} or {@see HostedFieldsCharged}
-     * again on a later pay call while another listener keeps failing on it. Two records repeat each other when both announce a charge
+     * again on a later pay call, and from its `announceOwed()`, while another listener keeps
+     * failing on it. Two records repeat each other when both announce a charge
      * ({@see identifiesCharge()}) with the same operation, gateway and status, and the same
      * transaction id and reference (for a charge, the reference is the merchant transaction id it
      * was sent with, which for a hosted fields charge is its session id).

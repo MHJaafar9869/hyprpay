@@ -97,8 +97,9 @@ final readonly class HostedFieldsTokens
      *
      * The signature, issuer, audience, claim shapes, and origin are all checked; only the expiry
      * is not. The returned session still reports {@see HostedFieldsSession::isExpired()}, so the
-     * checkout refuses every step with it. Use it only to replay a stored pay outcome, or to let
-     * the session's own page read a `session_expired` refusal.
+     * checkout refuses every step with it. Use it only to replay a stored pay outcome, to let the
+     * session's own page read a `session_expired` refusal, or to dispatch the charge events its
+     * outcome still owes ({@see HostedFieldsCheckout::announceOwed()}).
      *
      * @param  string  $token  Client token from the `Authorization: Bearer` header.
      * @param  string|null  $origin  The request's `Origin` header.

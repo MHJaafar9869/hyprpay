@@ -436,16 +436,30 @@ events off, nothing tells you about a hosted fields charge: read the outcome fro
 answer, your webhooks, or reconciliation.
 
 The checkout stores the outcome before it dispatches either event, so a listener can never
-change what the payer is told. A listener that throws is logged to the package log channel,
-and its event is dispatched again on the next `/pay` call for the session until it goes
-through. Delivery is therefore at least once: make your listener safe to run twice for the same
-session id. The package's own dashboard recorder writes one row per charge, and marks the order
-paid only for an authorized or captured result, never a pending one.
+change what the payer is told. A listener that throws is logged to the package log channel
+(`gateway.hosted_fields.listener_failed`), and its event stays owed. An owed event is
+dispatched again on the next `/pay` call for the session, and whenever your server calls
+`HostedFieldsCheckout::announceOwed($session)`, until it goes through. `announceOwed()` never
+calls the gateway, works after the session has expired, and returns how many owed events went
+through. Call it from a scheduled job, or once a broken listener is fixed, so delivery does not
+wait for the payer's browser to call `/pay` again.
+
+Owed events are kept with the outcome: until the session expires and for at least a day. An
+event still owed after that is never dispatched, so reconciliation (look the charge up by the
+order reference) and your gateway webhooks are the backstop.
+
+Delivery is therefore at least once, and every listener sees a re-sent event again, including
+those that handled it the first time: make your listener safe to run twice for the same
+session id. The package's own dashboard recorder is: its database and cache stores record a
+charge outcome they already hold only once (the cache store while the first is still in its
+buffer), so it keeps one row per charge. It marks the order paid only for an authorized or
+captured result, never a pending one.
 
 You can also call `HostedFieldsCheckout` from your own controllers instead of the package routes:
 verify the token with `HostedFieldsTokens::verify($token, $request->header('Origin'))` and pass
 the returned session to `context`, `setupPayerAuth`, `enrollPayerAuth`, `validatePayerAuth`
-and `pay`.
+and `pay`. `announceOwed` takes the same session; for an expired token, read it with
+`HostedFieldsTokens::verifyIgnoringExpiry()`.
 
 ## Installments
 
