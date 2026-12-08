@@ -60,6 +60,7 @@ final readonly class GeideaCheckoutOptions implements CheckoutOptions
     public static function fromArray(array $options): self
     {
         $agreementId = Value::nullableString($options['agreement_id'] ?? null);
+        $agreementType = self::enumOption(GeideaAgreementType::class, 'agreement type', $options['agreement_type'] ?? null);
 
         return new self(
             callbackUrl: Value::nullableString($options['callback_url'] ?? null),
@@ -68,7 +69,7 @@ final readonly class GeideaCheckoutOptions implements CheckoutOptions
             tokenId: Value::nullableString($options['token_id'] ?? null),
             agreement: blank($agreementId) ? null : new GeideaAgreement(
                 $agreementId,
-                self::enumOption(GeideaAgreementType::class, 'agreement type', $options['agreement_type'] ?? null) ?? GeideaAgreementType::Unscheduled,
+                $agreementType ?? GeideaAgreementType::Unscheduled,
             ),
             merchantName: Value::nullableString($options['merchant_name'] ?? null),
             hiddenWallets: array_values(array_map(Value::string(...), is_array($options['hidden_wallets'] ?? null) ? $options['hidden_wallets'] : [])),

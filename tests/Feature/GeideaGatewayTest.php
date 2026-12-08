@@ -186,6 +186,11 @@ it('reads an agreement type, operation and initiator given as an enum case, a kn
     'absent' => [[], GeideaAgreementType::Unscheduled, null, null],
 ]);
 
+it('refuses an unknown agreement type even when no agreement id is given', function (): void {
+    expect(fn (): GeideaCheckoutOptions => GeideaCheckoutOptions::fromArray(['agreement_type' => 'monthly']))
+        ->toThrow(InvalidArgumentException::class, 'Unknown Geidea agreement type');
+});
+
 it('refuses a present checkout option that is not a case of its enum', function (string $key, mixed $value): void {
     expect(fn (): GeideaCheckoutOptions => GeideaCheckoutOptions::fromArray(['agreement_id' => 'agr-1', $key => $value]))
         ->toThrow(InvalidArgumentException::class, 'Unknown Geidea');
