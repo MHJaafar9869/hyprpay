@@ -159,3 +159,54 @@ it('refuses a 3-D Secure result that does not prove the payer was authenticated,
         'consumerAuthenticationInformation' => ['cavv' => 'attempt-cavv', 'eciRaw' => '06', 'paresStatus' => 'A'],
     ]],
 ]);
+
+/**
+ * Charge token-a with the result of a frictionless enrolment whose answer carries the given extra
+ * consumer-authentication fields, and return the processingInformation block that was sent.
+ *
+ * @param  array<string, string>  $extraFields
+ * @return array<string, mixed>
+ */
+function proofChargeProcessing(array $extraFields, ?string $commerceIndicator = null): array
+{
+    $answer = proofEnrollmentAnswer();
+    $answer['consumerAuthenticationInformation'] = [...$answer['consumerAuthenticationInformation'], ...$extraFields];
+
+    $http = (new FakeHttpClient)->queueJson($answer, 201)->queueJson(['id' => 'pay_1', 'status' => 'AUTHORIZED'], 201);
+    $gateway = new CybersourceUnifiedCheckoutGateway(testCredentials(), $http);
+    $result = $gateway->enrollPayerAuth(new PayerAuthEnrollRequest(transientToken: 'token-a', money: Money::minor(2599, 'USD')));
+
+    $gateway->charge(new ChargeRequest(
+        transientToken: 'token-a',
+        money: Money::minor(2599, 'USD'),
+        commerceIndicator: $commerceIndicator,
+        payerAuthResult: $result,
+    ));
+
+    return json_decode((string) $http->lastRequest()?->body, true)['processingInformation'];
+}
+
+it('takes the commerce indicator from the 3-D Secure result when the charge sets none', function (array $extraFields, string $expected): void {
+    expect(proofChargeProcessing($extraFields)['commerceIndicator'] ?? null)->toBe($expected);
+})->with([
+    'its indicator' => [['indicator' => 'vbv', 'ecommerceIndicator' => 'internet'], 'vbv'],
+    'its ecommerce indicator, when it has no indicator' => [['ecommerceIndicator' => 'spa'], 'spa'],
+]);
+
+it('keeps the commerce indicator the charge sets over the one the result calls for', function (): void {
+    expect(proofChargeProcessing(['indicator' => 'vbv'], 'internet')['commerceIndicator'])->toBe('internet');
+});
+
+it('sends no commerce indicator of its own on the raw consumer-authentication path', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'pay_1', 'status' => 'AUTHORIZED'], 201);
+
+    (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))->charge(new ChargeRequest(
+        transientToken: 'token-a',
+        money: Money::minor(2599, 'USD'),
+        consumerAuthentication: ['cavv' => 'caller-cavv', 'eciRaw' => '05', 'indicator' => 'vbv'],
+    ));
+
+    $body = json_decode((string) $http->lastRequest()?->body, true);
+
+    expect($body['processingInformation'])->not->toHaveKey('commerceIndicator');
+});

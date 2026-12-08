@@ -28,6 +28,11 @@ final class PaymentPayload
      * {@see ConsumerAuthentication::fromResult()}), and the raw `consumerAuthentication` array is
      * then ignored. Without a result, the raw array is sent as given.
      *
+     * The commerce indicator is the request's own when it sets one. Otherwise, and only when a
+     * {@see PayerAuthResult} is given, it is the one that result calls for
+     * ({@see ConsumerAuthentication::commerceIndicator()}). A charge with the raw array and no
+     * indicator of its own sends none, as before.
+     *
      * @param  ChargeRequest  $request  Charge inputs (transient token, amount, capture flag, optional commerce indicator, billTo, order reference, consumer authentication, device fingerprint id).
      * @return array<string, mixed>
      */
@@ -35,8 +40,10 @@ final class PaymentPayload
     {
         $processingInformation = ['capture' => $request->capture];
 
-        if (filled($request->commerceIndicator)) {
-            $processingInformation['commerceIndicator'] = $request->commerceIndicator;
+        $commerceIndicator = self::commerceIndicator($request);
+
+        if (filled($commerceIndicator)) {
+            $processingInformation['commerceIndicator'] = $commerceIndicator;
         }
 
         if ($request->installment instanceof Installment) {
@@ -82,5 +89,19 @@ final class PaymentPayload
         }
 
         return $payload;
+    }
+
+    /**
+     * The commerce indicator to send: the request's own, else the one its 3-D Secure result calls for.
+     *
+     * @param  ChargeRequest  $request  Charge inputs carrying the optional commerce indicator and 3-D Secure result.
+     */
+    private static function commerceIndicator(ChargeRequest $request): ?string
+    {
+        return match (true) {
+            filled($request->commerceIndicator) => $request->commerceIndicator,
+            $request->payerAuthResult instanceof PayerAuthResult => ConsumerAuthentication::commerceIndicator($request->payerAuthResult),
+            default => null,
+        };
     }
 }

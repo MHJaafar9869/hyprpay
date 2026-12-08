@@ -61,6 +61,23 @@ final class ConsumerAuthentication
     }
 
     /**
+     * The commerce indicator a 3-D Secure result calls for, or null when it names none.
+     *
+     * CyberSource returns it in the result's `indicator` (e.g. `vbv`, `spa`), or in
+     * `ecommerceIndicator` when `indicator` is absent. When payer authentication and the
+     * authorization are separate calls, the authorization must carry it as its
+     * `processingInformation.commerceIndicator`, or the payment is not processed as authenticated.
+     *
+     * @param  PayerAuthResult  $result  The 3-D Secure result this server obtained for the charge's token.
+     */
+    public static function commerceIndicator(PayerAuthResult $result): ?string
+    {
+        $indicator = self::firstFilled($result->consumerAuthenticationInformation, ['indicator', 'ecommerceIndicator']);
+
+        return is_string($indicator) ? $indicator : null;
+    }
+
+    /**
      * The value of the first source field that is filled, or null when none is.
      *
      * @param  array<string, mixed>  $block  The result's consumerAuthenticationInformation block.

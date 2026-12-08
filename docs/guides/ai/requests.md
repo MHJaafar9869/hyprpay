@@ -50,7 +50,7 @@ Method:
 | `$billTo` | `?BillingAddress` | `null` | Billing address for the payer |
 | `$customer` | `?Customer` | `null` | Customer identity to associate |
 | `$consumerAuthentication` | `array<string,mixed>` | `[]` | Unverified 3DS cryptogram fields (cavv, eci, xid, …), forwarded as given; ignored when `$payerAuthResult` is set. Never fill it from browser input |
-| `$commerceIndicator` | `?string` | `null` | Commerce indicator overriding the default transaction type |
+| `$commerceIndicator` | `?string` | `null` | Commerce indicator overriding the default transaction type. When unset and `$payerAuthResult` is given, the result's `indicator` (else its `ecommerceIndicator`) is sent |
 | `$deviceFingerprintId` | `?string` | `null` | Device fingerprint session id for fraud screening |
 | `$idempotencyKey` | `?string` | `null` | Idempotency key; defaults to the order reference when omitted |
 | `$dcc` | `?DccQuote` | `null` | DCC quote to bill the cardholder in their currency; set `money` to the quote's converted amount |

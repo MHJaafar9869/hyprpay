@@ -38,7 +38,7 @@ final readonly class ChargeRequest
      * @param  BillingAddress|null  $billTo  Optional billing address for the payer
      * @param  Customer|null  $customer  Optional customer identity to associate with the charge
      * @param  array<string, mixed>  $consumerAuthentication  Unverified 3DS cryptogram fields (cavv, eci, xid, …), forwarded as given; ignored when `payerAuthResult` is set. Prefer `payerAuthResult`
-     * @param  string|null  $commerceIndicator  Optional commerce indicator overriding the default transaction type
+     * @param  string|null  $commerceIndicator  Optional commerce indicator overriding the default transaction type. When unset and `payerAuthResult` is given, the indicator that result calls for is sent
      * @param  string|null  $deviceFingerprintId  Optional device fingerprint session id for fraud screening
      * @param  string|null  $idempotencyKey  Optional idempotency key; sent to the gateway so a retried charge is not double-processed. Defaults to the order reference when omitted.
      * @param  DccQuote|null  $dcc  Optional DCC quote to bill the cardholder in their currency; set `money` to the quote's converted amount so the quoted rate is applied

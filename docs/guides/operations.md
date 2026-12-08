@@ -225,7 +225,9 @@ token with edited claims. `charge` also throws, before any call, when the result
 payer was authenticated: its `success` is `false` (the authentication failed, or its ECI was only
 attempted or not authenticated, see **ECI enforcement** below), or it `requiresChallenge()` (an
 enrolment that asked for a challenge, which only the following `validatePayerAuth` can prove). The
-`consumerAuthenticationInformation` sent with the charge is built from that result alone. Keep the result server-side between the steps (in the session, for
+`consumerAuthenticationInformation` sent with the charge is built from that result alone, and when
+the charge sets no `commerceIndicator` the one the result calls for (its `indicator`, else its
+`ecommerceIndicator`, such as `vbv` or `spa`) is sent, so the payment is processed as authenticated. Keep the result server-side between the steps (in the session, for
 example), and send `transientToken` on `validatePayerAuth` too: a result validated without it
 records no token and is refused as proof. The raw `ChargeRequest::$consumerAuthentication` array
 still works and is forwarded as given, so it is the unverified path: never fill it from anything
