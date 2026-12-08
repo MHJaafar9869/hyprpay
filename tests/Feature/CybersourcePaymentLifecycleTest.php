@@ -87,13 +87,15 @@ it('credits a card with no original transaction behind it', function (): void {
         ]);
 });
 
-it('falls back to Refunded when a credit response carries no recognised status', function (): void {
-    [$gateway] = lifecycleGateway();
+it('falls back to Refunded when a credit response carries a status the driver does not recognise', function (): void {
+    [$gateway, $http] = lifecycleGateway();
+    $http->queueJson(['id' => 'cr_1', 'status' => 'NOT_A_KNOWN_STATUS'], 201);
 
     $result = $gateway->creditPayment(new CreditRequest(money: Money::minor(100, 'USD'), paymentInstrumentId: 'pi_1'));
 
     expect($result->status)->toBe(PaymentStatus::Refunded)
-        ->and($result->success)->toBeTrue();
+        ->and($result->success)->toBeTrue()
+        ->and($result->outcomeUnknown)->toBeFalse();
 });
 
 it('credits a vaulted instrument instead of a token', function (): void {

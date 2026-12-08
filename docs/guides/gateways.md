@@ -815,9 +815,10 @@ transaction id, reconciliation id and reason CyberSource did send. A call gets n
   not be read before the timeout. A `500` or `502` that does carry a CyberSource status is read
   from that status;
 - CyberSource answered `SERVER_ERROR`, `SERVER_TIMEOUT`, `SERVICE_TIMEOUT` or `PROCESSOR_TIMEOUT`;
-- a void or reversal (the second row above) was answered `2xx` with no status at all. That answer
-  does not say the void or reversal happened. A status the driver does not recognize is still read
-  as `Voided` or `Reversed`;
+- any of these calls was answered `2xx` with no status at all (an empty body, or one without
+  `status`). That answer does not say whether the money moved. A status the driver does not
+  recognize is still read as before: `Voided` or `Reversed` for a void or reversal, `Refunded` for
+  a `refund`, `refundCapture` or `creditPayment`, and `Failed` for the others;
 - CyberSource answered that the request duplicates one it has already seen (`409`, or `400` with
   the reason `DUPLICATE_REQUEST`), on any attempt. An earlier request under the same idempotency
   key arrived, and that answer does not say what became of it. The earlier request may be an
