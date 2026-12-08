@@ -8,6 +8,7 @@ use Closure;
 use Hyprpay\Payments\Domain\Contract\HttpClient;
 use Hyprpay\Payments\Domain\Http\HttpRequest;
 use Hyprpay\Payments\Domain\Http\HttpResponse;
+use Hyprpay\Payments\Infrastructure\Support\Value;
 use Throwable;
 
 /**
@@ -34,9 +35,31 @@ use Throwable;
  * so the caller must see the timeout, not the refusal. An attempt may have been processed when
  * it failed without proof that it never left ({@see TransportFailure::neverSent()}), or when it
  * was answered with a status in {@see POSSIBLY_PROCESSED_STATUSES}.
+ *
+ * The same holds when a retry is answered as a duplicate of a request the server has already
+ * seen ({@see isDuplicateAnswer()}). That answer is about the retry, not the request: it says an
+ * earlier attempt arrived, so the earlier attempt that may have been processed is reported
+ * instead. Any other answer that is not retryable, a 4xx included, is still returned as is.
  */
 final readonly class RetryingHttpClient implements HttpClient
 {
+    /**
+     * HTTP status of a conflict, which a server that deduplicates by idempotency key answers when
+     * the key is already in use (RFC 9110, section 15.5.10).
+     */
+    private const CONFLICT = 409;
+
+    /**
+     * HTTP status of a bad request, which CyberSource answers with {@see DUPLICATE_REQUEST_REASON}
+     * for a request it has already seen.
+     */
+    private const BAD_REQUEST = 400;
+
+    /**
+     * The reason CyberSource gives, in the top-level `reason` of a 400 body, for a duplicate request.
+     */
+    private const DUPLICATE_REQUEST_REASON = 'DUPLICATE_REQUEST';
+
     /**
      * Retryable statuses after which the request may still have been processed.
      *
@@ -82,7 +105,8 @@ final readonly class RetryingHttpClient implements HttpClient
      * status, since a response means it reached the gateway.
      *
      * A response with a status that is not retryable is the server's answer and is returned as
-     * is. Any other end (the attempts ran out, or a failure that is not retried was thrown) is
+     * is, unless it is a duplicate answer ({@see isDuplicateAnswer()}). Any other end (the attempts
+     * ran out, a failure that is not retried was thrown, or a retry was answered as a duplicate) is
      * reported through {@see giveUp()}, so an earlier attempt that may have been processed is not
      * hidden behind a later failure.
      *
@@ -109,7 +133,7 @@ final readonly class RetryingHttpClient implements HttpClient
             }
 
             if (! $this->isRetryableStatus($response->status)) {
-                return $response;
+                return $this->isDuplicateAnswer($response) ? $this->giveUp($possiblyProcessed, $response) : $response;
             }
 
             if ($attempt >= $this->maxAttempts || ! $request->replayable) {
@@ -140,6 +164,24 @@ final readonly class RetryingHttpClient implements HttpClient
         $outcome = $possiblyProcessed ?? $last;
 
         return $outcome instanceof HttpResponse ? $outcome : throw $outcome;
+    }
+
+    /**
+     * Whether the response says the request duplicates one the server has already seen.
+     *
+     * Covers a 409, which a server that deduplicates by idempotency key answers when the key is
+     * in use or its first request is still being handled, and CyberSource's 400 whose top-level
+     * `reason` is `DUPLICATE_REQUEST`. A first attempt answered so is returned as is by
+     * {@see giveUp()}, which falls back to the last outcome when no earlier attempt may have
+     * been processed.
+     *
+     * @param  HttpResponse  $response  The response to a non-retryable attempt.
+     */
+    private function isDuplicateAnswer(HttpResponse $response): bool
+    {
+        return $response->status === self::CONFLICT
+            || ($response->status === self::BAD_REQUEST
+                && Value::string(data_get($response->json(), 'reason')) === self::DUPLICATE_REQUEST_REASON);
     }
 
     /**

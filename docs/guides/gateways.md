@@ -807,7 +807,8 @@ transaction id, reconciliation id and reason CyberSource did send. A call gets n
 - an automatic retry (below) failed after an earlier attempt may have reached CyberSource. A charge
   whose first attempt timed out and whose retries were refused, a charge answered `500` and then
   timed out or answered `503`, or a capture answered `504` and then `503`, is still reported as
-  unknown, not by its last attempt.
+  unknown, not by its last attempt. So is a retry answered as a duplicate of the earlier attempt
+  (`409`, or `400` with the reason `DUPLICATE_REQUEST`); any other `4xx` is still a refusal.
 
 The money may have moved, so hold the order, reconcile it, and do not let the payer pay again (or
 send the refund or transfer again) until you know. A connection that never opened (DNS failure,

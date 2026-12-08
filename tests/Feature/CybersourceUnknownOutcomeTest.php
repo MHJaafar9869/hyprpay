@@ -337,6 +337,30 @@ it('holds a keyed charge as pending when the retries after a 500 fail too', func
     'two 503s' => [[new HttpResponse(503, '<html>Service Unavailable</html>'), new HttpResponse(503, '<html>Service Unavailable</html>')]],
 ]);
 
+it('holds a keyed charge as pending when a retry after a possibly processed attempt is answered as a duplicate', function (HttpResponse|Throwable $earlier, HttpResponse $duplicate): void {
+    $inner = unknownOutcomeSequence([$earlier, $duplicate]);
+    $http = new RetryingHttpClient($inner, retryableExceptions: [ConnectionException::class], sleeper: static fn (int $microseconds): null => null);
+
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1'));
+
+    expect($inner->attempts)->toBe(2)
+        ->and($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->outcomeUnknown)->toBeTrue();
+})->with([
+    'a 504 then a duplicate request' => [new HttpResponse(504, '<html>Gateway Timeout</html>'), new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"DUPLICATE_REQUEST"}')],
+    'a lost answer then a 409' => [unknownOutcomeReadTimeout(), new HttpResponse(409, '{}')],
+]);
+
+it('still fails a keyed charge whose retry after a 504 is refused for another reason', function (): void {
+    $inner = unknownOutcomeSequence([new HttpResponse(504, '<html>Gateway Timeout</html>'), new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"MISSING_FIELD"}')]);
+    $http = new RetryingHttpClient($inner, sleeper: static fn (int $microseconds): null => null);
+
+    expect(fn (): PaymentResult => (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1')))
+        ->toThrow(GatewayRequestException::class);
+});
+
 it('reads a 500 that carries a CyberSource status from that status', function (): void {
     $http = (new FakeHttpClient)->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'INVALID_DATA'], 500);
 
