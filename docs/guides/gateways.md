@@ -498,6 +498,16 @@ outcome plus the reusable TMS token — making no `/pts/v2/payments` call and no
 transaction-search lookup. A wallet result (Apple Pay / Google Pay) yields no reusable
 credential, flagged via `OrchestratedPaymentResult::$isWallet`.
 
+When you authorize first (`charge` with `capture: false`) and call `capture` later, CyberSource
+answers a capture it accepted with `PENDING`: the capture was submitted for settlement, and
+settlement normally completes it without you. A merchant set up for online capture gets
+`TRANSMITTED` instead, meaning the capture went to the processor at once. `capture` reports
+either answer as `Captured` with
+`success` `true`, so the capture alone marks the order paid. If settlement later rejects the
+capture, that shows up in a transaction search or a webhook, not in this result. A capture whose
+outcome CyberSource did not give is still `Pending` with `outcomeUnknown` `true` (see **Undoing a request whose reply
+never arrived** below).
+
 For a lighter-weight, build-your-own card form there is also **Flex Microform**:
 `createMicroformSession` mints a Microform v2 capture context (`POST /microform/v2/sessions`)
 that configures only the secure card fields — the browser origins allowed to launch Microform
@@ -747,6 +757,7 @@ and authorizing again would withhold the funds twice.
 $cybersource->incrementAuthorization(new IncrementAuthorizationRequest(
     transactionId: $paymentId,
     additionalAmount: Money::minor(5000, 'USD'),   // adds $50 to the existing hold
+    idempotencyKey: 'increment:stay-42:3',         // one per increment; without it, sent once
 ));
 ```
 
@@ -782,6 +793,128 @@ cardholder's card until the issuer expires it, which can take days.
 This complements rather than replaces reconciling by reference:
 `findSuccessfulTransactionByReference` tells you *whether* a lost request settled and is eventually
 consistent; a timeout void *undoes* it, and acts immediately.
+
+You do not have to catch the timeout yourself to know you are in this case. When a call that moves
+money gets no outcome, the driver returns a pending result with `outcomeUnknown` `true`, never a
+decline or a failure. These calls are covered:
+
+| Call | Result |
+|---|---|
+| `charge`, `capture`, `chargeStoredCredential`, `chargeWallet`, `creditPayment`, `incrementAuthorization` | `PaymentResult` |
+| `void`, `reverseAuthorization`, `voidCapture`, `voidCredit`, `voidRefund`, `timeoutVoid`, `timeoutReversal` | `PaymentResult` |
+| `refund`, `refundCapture` | `RefundResult` |
+| `pushFunds`, `pullFunds`, `refundPullFunds`, `reversePullFunds` | `FundsTransferResult` |
+| `createSubscription`, `activateSubscription` | not covered: they return a `SubscriptionResult`, so a call with no known outcome still throws. Read the subscription back (`getSubscription`, `listSubscriptions`) before you send it again |
+
+The result has `status` `Pending`, `success` `false` and `outcomeUnknown` `true`, and keeps any
+transaction id, reconciliation id and reason CyberSource did send. A call gets no outcome when:
+
+- the answer was lost after the request went out (a read timeout, a connection reset). A transport
+  other than the bundled one is recognised when it throws a PSR-18
+  `Psr\Http\Client\NetworkExceptionInterface`;
+- CyberSource's edge answered `504`, or answered `500` or `502` with a body that carries no
+  CyberSource status (an empty body or an HTML error page). This includes a `504` whose body could
+  not be read before the timeout. A `500` or `502` that does carry a CyberSource status is read
+  from that status;
+- CyberSource answered `SERVER_ERROR`, `SERVER_TIMEOUT`, `SERVICE_TIMEOUT` or `PROCESSOR_TIMEOUT`;
+- any of these calls was answered `2xx` with no status at all (an empty body, or one without
+  `status`). That answer does not say whether the money moved. A status the driver does not
+  recognize is still read as before: `Voided` for `void`, `voidCapture`, `voidCredit`, `voidRefund`
+  and `timeoutVoid`, `Reversed` for `reverseAuthorization` and `timeoutReversal`, `Refunded` for
+  `refund`, `refundCapture` and `creditPayment`, and `Failed` for the others, `refundPullFunds` and
+  `reversePullFunds` included;
+- CyberSource answered that the request duplicates one it has already seen (`409`, or `400` with
+  the reason `DUPLICATE_REQUEST`), on any attempt. An earlier request under the same idempotency
+  key arrived, and that answer does not say what became of it. The earlier request may be an
+  automatic retry's first attempt (even one answered `503`), or your own earlier call whose answer
+  was lost and that you sent again under the same key. On a first call it can also mean that you
+  reused a key: the same `idempotencyKey` (or the same `orderReference` a key defaults to) on two
+  different calls, such as a charge and a subscription created for one order. Give each call its
+  own key. Any other `4xx` is still a refusal;
+- an automatic retry (below) failed after an earlier attempt may have reached CyberSource. A charge
+  whose first attempt timed out and whose retries were refused, a charge answered `500` and then
+  timed out or answered `503`, or a capture answered `504` and then `503`, is still reported as
+  unknown, not by its last attempt.
+
+The money may have moved, so hold the order, reconcile it, and do not let the payer pay again (or
+send the refund, transfer, void or reversal again) until you know. A connection that never opened
+(DNS failure, connection refused) on every attempt still throws, because nothing reached
+CyberSource.
+
+```php
+$result = $cybersource->charge($request);
+
+if ($result->outcomeUnknown) {
+    // Hold the order as pending; reconcile by reference, or timeoutReversal() on the
+    // merchantTransactionId, before you mark it failed or charge again.
+}
+```
+
+A void or reversal left pending is settled the same way: look the transaction up before you send
+the call again. Read the original with `getTransaction($transactionId)`, or search by its reference
+with `listTransactionsByReference($reference)`, and check whether it is already voided or reversed.
+Sending the call again under the same `idempotencyKey` is safe, because CyberSource deduplicates it
+by that key. If the first call did arrive, though, the answer is a duplicate, which reads as unknown
+again, so the lookup is what tells you the outcome.
+
+The automatic retries (`gateway.http.retries`) re-send a call that moves money only when it
+carries an idempotency key, which CyberSource deduplicates it by. The key is the request's
+`idempotencyKey` when set, and otherwise falls back as follows:
+
+| Call | Key sent |
+|---|---|
+| `charge`, `chargeStoredCredential`, `chargeWallet`, `createSubscription`, `updateSubscription` | `idempotencyKey`, else `orderReference` |
+| `creditPayment` | `idempotencyKey`, else `credit:` followed by `orderReference` |
+| `pushFunds`, `pullFunds` | `idempotencyKey`, else `push-funds:` or `pull-funds:` followed by `merchantTransactionId`, or by `orderReference` when there is no `merchantTransactionId` |
+| `refundPullFunds`, `reversePullFunds` | `idempotencyKey`, else `refund-pull-funds:` or `reverse-pull-funds:` followed by the `transferId` of the pull |
+| `timeoutVoid`, `timeoutReversal` | `idempotencyKey`, else `timeout-void:` or `timeout-reversal:` followed by `merchantTransactionId` |
+| `capture`, `refund`, `refundCapture`, `void`, `reverseAuthorization`, `voidCapture`, `voidCredit`, `voidRefund`, `incrementAuthorization` | `idempotencyKey` only |
+| `activateSubscription` | none: it can bill the cycles missed while the subscription was suspended |
+
+`createSubscription` and `updateSubscription` fall back to the same `orderReference` key as a charge
+on that order, so when both happen on one order, pass an explicit `idempotencyKey` to the
+subscription call.
+
+A call that shares its reference with another call gets a default key of its own: a timeout void
+for `mtid-charge-1` is sent as `timeout-void:mtid-charge-1`, never as the `mtid-charge-1` the charge
+or transfer it undoes may have used, and a credit for order `ORDER-1` is sent as `credit:ORDER-1`,
+never as the `ORDER-1` a charge on that order defaults to. A pull and a push for order `ORDER-1`
+are sent as `pull-funds:ORDER-1` and `push-funds:ORDER-1`, so they never share a key with each
+other or with a charge on that order. A pull's refund or reversal is keyed by the pull's own id
+(`refund-pull-funds:aft_1`), so two pulls on one order are refunded under different keys.
+CyberSource answers a request under a key it has already seen as a duplicate, and the driver reads
+that as an unknown outcome, so a reused key would leave the second call pending whatever became of
+it. Two credits on one order share the default key, and so do two pushes or two pulls on one order
+sent without a `merchantTransactionId`, so give each its own `idempotencyKey` (or
+`merchantTransactionId`). `incrementAuthorization` has no default key: two
+increments of the same amount on one authorization are both real, and nothing in the request tells
+them apart. Pass an `idempotencyKey` unique to each increment (for example `increment:stay-42:3`)
+to have it retried.
+
+A call that ends up with no key (for example a `capture` or `refund` without `idempotencyKey`, a
+`charge` with neither `idempotencyKey` nor `orderReference`, an `incrementAuthorization` without
+`idempotencyKey`, or any `activateSubscription`) is sent
+once. It is never re-sent after any response or after a failure that may have reached CyberSource,
+and is retried only when the connection provably never opened. Every other call, including the
+`POST`s that only read (a transaction search, a capture context or Microform session, a BIN lookup,
+and the 3-D Secure setup, enrolment and validation steps), is retried as usual.
+
+The same retry layer serves every gateway, so two of its rules hold for every driver, not only
+CyberSource. When its retries run out, the driver gets the earliest attempt that may have reached
+the gateway (a failure after the request was sent, or a `500`, `502` or `504` answer) instead of
+the last attempt's failure. When a retry after such an attempt is answered as a duplicate (`409`,
+or `400` with the reason `DUPLICATE_REQUEST`), the driver gets that earlier attempt instead of the
+duplicate answer. What the driver does with it is its own: CyberSource reports it as an unknown
+outcome, as above, and another driver may throw it. A duplicate answer to the first attempt
+reaches the driver as is, and only CyberSource reads it as an unknown outcome.
+
+**Behaviour change: `GatewayRequestException::isRetryable()` is `false` for `500`, `502` and
+`504`.** It is `true` only for `408`, `429` and `503`, which say the gateway did not handle the
+request. It used to be `true` for `502` and `504` as well. After a `500`, `502` or `504` the
+request may have been processed, so an application that sends a call again whenever
+`isRetryable()` is `true` could charge, capture or refund twice. Reconcile such a call (by order
+reference, or with `timeoutVoid` or `timeoutReversal`) before you send it again. The automatic
+retries above do not read `isRetryable()` and are unchanged.
 
 Finally, `refreshPaymentStatus` asks CyberSource to re-check with the **processor**, for the
 alternative payment methods that settle asynchronously — unlike `getTransaction`, which reads

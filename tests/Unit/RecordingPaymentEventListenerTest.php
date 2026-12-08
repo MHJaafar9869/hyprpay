@@ -6,6 +6,7 @@ use Hyprpay\Payments\Domain\Enum\GatewayName;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Enum\WalletType;
 use Hyprpay\Payments\Domain\Event\DccRateQuoted;
+use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
 use Hyprpay\Payments\Domain\Event\InstrumentVaulted;
 use Hyprpay\Payments\Domain\Event\PayerAuthenticationEnrolled;
 use Hyprpay\Payments\Domain\Event\PayerAuthenticationSetUp;
@@ -52,6 +53,22 @@ it('records a charge with its outcome and amount', function (): void {
         ->and($record->transactionId)->toBe('txn_1')
         ->and($record->amountMinor)->toBe(2599)
         ->and($record->currency)->toBe('USD');
+});
+
+it('records a charge with the merchant transaction id it was sent with as its reference', function (): void {
+    $activity = new InMemoryPaymentActivity;
+
+    (new RecordingPaymentEventListener($activity))->handle(new PaymentCharged(
+        GatewayName::CybersourceUnifiedCheckout,
+        'ORD-1',
+        Money::minor(2599, 'USD'),
+        new PaymentResult(false, PaymentStatus::Pending, outcomeUnknown: true),
+        'session-1',
+    ));
+
+    expect($activity->records[0]->reference)->toBe('session-1')
+        ->and($activity->records[0]->transactionId)->toBeNull()
+        ->and($activity->records[0]->identifiesCharge())->toBeTrue();
 });
 
 it('records a refund with the refund id as the transaction and the captured id as reference', function (): void {
@@ -102,6 +119,23 @@ it('records a webhook using the verified flag as the outcome', function (): void
         ->and($record->transactionId)->toBe('WT-1')
         ->and($record->reference)->toBe('PAYMENT.CAPTURE.COMPLETED')
         ->and($record->status)->toBe(PaymentStatus::Captured);
+});
+
+it('records a verified webhook or a 3-D Secure leg that reports Pending as not paid', function (): void {
+    $activity = new InMemoryPaymentActivity;
+    $listener = new RecordingPaymentEventListener($activity);
+
+    $listener->handle(new WebhookReceived(GatewayName::PayPal, new WebhookEvent(true, 'PAYMENT.CAPTURE.PENDING', 'WT-2', PaymentStatus::Pending)));
+    $listener->handle(new PayerAuthenticationEnrolled(GatewayName::CybersourceUnifiedCheckout, 'ORD-3', Money::minor(2599, 'USD'), new PayerAuthResult(true, 'AUTHENTICATION_SUCCESSFUL', authenticationTransactionId: 'auth_1')));
+    $listener->handle(new PaymentCharged(GatewayName::CybersourceUnifiedCheckout, 'ORD-3', Money::minor(2599, 'USD'), new PaymentResult(true, PaymentStatus::Authorized, 'txn_1')));
+
+    [$charge, $leg, $webhook] = $activity->records;
+
+    expect($webhook->success)->toBeTrue()
+        ->and($webhook->isPaid())->toBeFalse()
+        ->and($leg->success)->toBeTrue()
+        ->and($leg->isPaid())->toBeFalse()
+        ->and($charge->isPaid())->toBeTrue();
 });
 
 it('records a vaulting keyed by the customer reference', function (): void {
@@ -268,4 +302,40 @@ it('records a failed authentication leg as failed', function (): void {
 
     expect($activity->records[0]->status)->toBe(PaymentStatus::Failed)
         ->and($activity->records[0]->success)->toBeFalse();
+});
+
+it('records a hosted fields charge the driver did not answer, keyed by its session', function (): void {
+    $activity = new InMemoryPaymentActivity;
+
+    (new RecordingPaymentEventListener($activity))->handle(new HostedFieldsCharged(
+        GatewayName::CybersourceUnifiedCheckout,
+        'session-1',
+        'ORD-1',
+        Money::minor(25000, 'USD'),
+        new PaymentResult(false, PaymentStatus::Pending, code: 'outcome_unknown'),
+        answered: false,
+    ));
+
+    expect($activity->records)->toHaveCount(1)
+        ->and($activity->records[0]->operation)->toBe('HostedFieldsCharged')
+        ->and($activity->records[0]->status)->toBe(PaymentStatus::Pending)
+        ->and($activity->records[0]->success)->toBeFalse()
+        ->and($activity->records[0]->orderReference)->toBe('ORD-1')
+        ->and($activity->records[0]->reference)->toBe('session-1')
+        ->and($activity->records[0]->amountMinor)->toBe(25000);
+});
+
+it('does not record a hosted fields charge again when PaymentCharged already recorded it', function (): void {
+    $activity = new InMemoryPaymentActivity;
+
+    (new RecordingPaymentEventListener($activity))->handle(new HostedFieldsCharged(
+        GatewayName::CybersourceUnifiedCheckout,
+        'session-1',
+        'ORD-1',
+        Money::minor(25000, 'USD'),
+        new PaymentResult(true, PaymentStatus::Captured, 'txn_1'),
+        answered: true,
+    ));
+
+    expect($activity->records)->toBe([]);
 });

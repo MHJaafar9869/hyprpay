@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Hyprpay\Payments\Domain\Enum\GatewayName;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
+use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
 use Hyprpay\Payments\Domain\Event\PaymentCaptured;
 use Hyprpay\Payments\Domain\Event\PaymentRefunded;
 use Hyprpay\Payments\Domain\Event\WebhookReceived;
@@ -12,6 +13,7 @@ use Hyprpay\Payments\Domain\Result\RefundResult;
 use Hyprpay\Payments\Domain\Result\WebhookEvent;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Events\LoggingPaymentEventListener;
+use Hyprpay\Payments\Tests\Support\FailingLogger;
 
 it('logs a redaction-safe audit line at info level for a capture', function (): void {
     $logger = new RecordingLogger;
@@ -82,4 +84,43 @@ it('logs the verification flag for a webhook event', function (): void {
         ->and($context['verified'])->toBeTrue()
         ->and($context['transaction'])->toBe('WT-1')
         ->and($context['status'])->toBe('captured');
+});
+
+it('logs a hosted fields charge with its order, session, amount and outcome', function (): void {
+    $logger = new RecordingLogger;
+
+    (new LoggingPaymentEventListener($logger))->handle(new HostedFieldsCharged(
+        GatewayName::CybersourceUnifiedCheckout,
+        'session-1',
+        'ORD-1',
+        Money::minor(25000, 'USD'),
+        new PaymentResult(false, PaymentStatus::Pending, code: 'outcome_unknown'),
+        answered: false,
+    ));
+
+    expect($logger->records[0]['context'])->toMatchArray([
+        'event' => 'HostedFieldsCharged',
+        'gateway' => 'cybersource_uc',
+        'order' => 'ORD-1',
+        'session' => 'session-1',
+        'amount' => '250.00',
+        'currency' => 'USD',
+        'status' => 'pending',
+        'success' => false,
+    ]);
+});
+
+it('ignores a logger that throws, so a payment the gateway took is not turned into an exception', function (): void {
+    $handled = false;
+
+    (new LoggingPaymentEventListener(new FailingLogger))->handle(new PaymentCaptured(
+        GatewayName::PayPal,
+        'AUTH-1',
+        'ORD-1',
+        Money::minor(10000, 'USD'),
+        new PaymentResult(true, PaymentStatus::Captured, 'CAP-1'),
+    ));
+    $handled = true;
+
+    expect($handled)->toBeTrue();
 });

@@ -184,6 +184,19 @@ it('dispatches PaymentCharged after a charge, carrying the result', function ():
         ->and($event->result->transactionId)->toBe('CH-1');
 });
 
+it('dispatches PaymentCharged with the merchant transaction id the charge was sent with', function (?string $merchantTransactionId): void {
+    [$gateway, $events] = eventGateway();
+
+    $gateway->charge(new ChargeRequest(transientToken: 'tok', money: usd(), orderReference: 'ORD-1', merchantTransactionId: $merchantTransactionId));
+
+    $event = $events->last();
+    expect($event)->toBeInstanceOf(PaymentCharged::class)
+        ->and($event->merchantTransactionId)->toBe($merchantTransactionId);
+})->with([
+    'an id' => 'MTX-1',
+    'none' => null,
+]);
+
 it('dispatches PaymentCaptured with the authorization id', function (): void {
     [$gateway, $events] = eventGateway();
 

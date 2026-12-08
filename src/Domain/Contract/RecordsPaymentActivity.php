@@ -18,6 +18,10 @@ interface RecordsPaymentActivity
     /**
      * Persist a single PII-safe activity record produced from a payment domain event.
      *
+     * The same charge can be announced more than once (see {@see PaymentActivityRecord::repeats()}).
+     * The package's database and cache stores record a repeat of a charge outcome they already
+     * hold only once; an implementation that counts payments should do the same.
+     *
      * @param  PaymentActivityRecord  $record  The record to store.
      */
     public function record(PaymentActivityRecord $record): void;

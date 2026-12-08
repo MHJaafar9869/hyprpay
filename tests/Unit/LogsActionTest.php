@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Hyprpay\Payments\Infrastructure\Support\Concerns\LogsAction;
+use Hyprpay\Payments\Tests\Support\FailingLogger;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -103,4 +104,25 @@ it('still logs the timing when the callback throws, then rethrows', function ():
     expect($call)->toThrow(RuntimeException::class);
     expect($logger->records)->toHaveCount(1)
         ->and($logger->records[0]['context'])->toHaveKey('duration_ms');
+});
+
+it('returns the callback result when the logger throws', function (): void {
+    $result = (new LogsActionSubject(new FailingLogger))->timed('Charging', fn (): string => 'authorized');
+
+    expect($result)->toBe('authorized');
+});
+
+it('rethrows the callback exception, not the logger one, when the logger throws', function (): void {
+    $call = fn (): mixed => (new LogsActionSubject(new FailingLogger))->timed('Charging', function (): void {
+        throw new DomainException('Card declined');
+    });
+
+    expect($call)->toThrow(DomainException::class, 'Card declined');
+});
+
+it('ignores a logger that throws on a plain log line', function (): void {
+    $subject = new LogsActionSubject(new FailingLogger);
+
+    expect(fn () => $subject->info('Charging order'))->not->toThrow(Throwable::class)
+        ->and(fn () => $subject->error('boom'))->not->toThrow(Throwable::class);
 });

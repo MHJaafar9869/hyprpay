@@ -111,7 +111,7 @@ All `env()` reads. Every key below.
 | Key | Env var | Default | Meaning |
 |---|---|---|---|
 | `http.timeout` | `GATEWAY_HTTP_TIMEOUT` | `30` | Per-request timeout (seconds). |
-| `http.retries` | `GATEWAY_HTTP_RETRIES` | `2` | Retry count for transient failures (408/429/5xx, connection timeouts). Attempts = retries + 1. `0` disables. |
+| `http.retries` | `GATEWAY_HTTP_RETRIES` | `2` | Retry count for transient failures (HTTP 408, 429, 500, 502, 503 and 504, and connection timeouts). Attempts = retries + 1. `0` disables. |
 | `http.retry_base_delay_ms` | `GATEWAY_HTTP_RETRY_BASE_MS` | `200` | Base delay (ms) for exponential backoff. |
 | `http.logging` | `GATEWAY_HTTP_LOGGING` | `false` | Log request/response metadata (never headers/bodies) via PSR-3. |
 | `http.rate_limit` | `GATEWAY_HTTP_RATE_LIMIT` | `false` | Enable the per-process token-bucket rate limiter. |
@@ -136,6 +136,17 @@ All `env()` reads. Every key below.
 | `logging.channel` | `GATEWAY_LOG_CHANNEL` | `null` | Route SDK logs to a named channel from `config/logging.php`; `null` → dedicated daily `hyprpay-YYYY-MM-DD.log` under `storage/logs`. |
 | `logging.days` | `GATEWAY_LOG_DAYS` | `14` | Retention (days) for the dedicated `hyprpay` channel. |
 | `logging.level` | `GATEWAY_LOG_LEVEL` | `debug` | Minimum level for the dedicated `hyprpay` channel. |
+
+### `hosted_fields.*`: hosted card fields (CyberSource Microform)
+| Key | Env var | Default | Meaning |
+|---|---|---|---|
+| `hosted_fields.secret` | `GATEWAY_HOSTED_FIELDS_SECRET` | `null` | Secret the HS256 client-token key is derived from. Empty: the application key (`app.key`) is used. |
+| `hosted_fields.ttl` | `GATEWAY_HOSTED_FIELDS_TTL` | `1800` | Seconds a session and its client token stay valid. At most `86400`; larger values are cut to it. |
+| `hosted_fields.max_enrollments` | `GATEWAY_HOSTED_FIELDS_MAX_ENROLLMENTS` | `5` | 3-D Secure enrollments one session may start; the next is refused with `too_many_attempts`. |
+| `hosted_fields.cache` | `GATEWAY_HOSTED_FIELDS_CACHE_STORE` | `null` | Cache store for 3-D Secure results, pay outcomes, pay locks and the origins whose sessions can still be called (for CORS preflight: a session's lifetime plus a day, and as long as its pay outcome is kept). Must be shared and support atomic locks. `null`: default store. The pay lock is held for (`http.timeout` + the rate limiter's longest wait) x (`http.retries` + 1), plus the retry backoff and 30 seconds; with an `http.timeout` of 0 or less (no limit), for one day. The rate limiter's longest wait is `ceil(http.rate_limit_per_seconds / http.rate_limit_max_requests)` seconds when `http.rate_limit` is on, else 0. |
+| `hosted_fields.routes.enabled` | `GATEWAY_HOSTED_FIELDS_ROUTES` | `false` | Mount the browser routes (`context`, `payer-auth/setup`, `payer-auth/enroll`, `payer-auth/validate`, `pay`, plus `OPTIONS` for CORS). |
+| `hosted_fields.routes.prefix` | `GATEWAY_HOSTED_FIELDS_PREFIX` | `hyprpay/hosted-fields` | URL prefix of the routes. Keep it out of the app's own `config/cors.php` paths. |
+| `hosted_fields.routes.middleware` | none | `['throttle:60,1']` | Host middleware run before `AuthenticateHostedFieldsSession`. Never the `web` group (sessions and CSRF). |
 
 ### `gateways.{key}.*` — per-gateway credentials (fallback)
 Read by `ConfigCredentialResolver` when no explicit `GatewayCredentials` are passed. Host resolution in `GatewayCredentials::fromConfig()`: explicit `host` if present, else `test_host` (test mode) / `live_host` (live), falling back to the CyberSource sandbox/live hostnames. `shared_secret` is the only field required for `isComplete()`; it is the base64 REST shared secret (base64-decoded before HMAC signing). To source credentials dynamically (DB, vault, per-tenant), pass them explicitly to the factory or bind a custom `CredentialResolver`.

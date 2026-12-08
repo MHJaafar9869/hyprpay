@@ -19,9 +19,17 @@ return [
     | HTTP transport
     |--------------------------------------------------------------------------
     |
-    | Applies to every gateway. Transient failures (HTTP 408/429/5xx and
-    | connection timeouts) are retried with exponential backoff — safe because
-    | requests are deterministic and idempotent. Set retries to 0 to disable.
+    | Applies to every gateway. Transient failures (HTTP 408, 429, 500, 502,
+    | 503 and 504, and connection timeouts) are retried with exponential
+    | backoff. Requests are built deterministically, so the gateway
+    | deduplicates a retry when the call carries an idempotency key or another
+    | reference it deduplicates by (such as the order reference). Not every
+    | call carries one. A driver can mark a call with no key as not replayable
+    | (CyberSource does so for a POST or PATCH that moves money, such as a
+    | charge, capture or refund, sent without one): it is then retried only
+    | when the connection provably never opened. A keyless call its driver
+    | does not mark (a Tamara capture or refund, for example) is retried like
+    | any other. Set retries to 0 to disable.
     | Enable logging to record request/response metadata (never headers or
     | bodies) through the application's PSR-3 logger.
     |
@@ -157,6 +165,46 @@ return [
              * treat the tables accordingly.
              */
             'api_responses' => (bool) env('GATEWAY_DASHBOARD_API_RESPONSES', false),
+        ],
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Hosted card fields
+    |--------------------------------------------------------------------------
+    |
+    | Lets a merchant render CyberSource Microform card fields on their own page
+    | while the payer's browser drives 3-D Secure and the charge through a few
+    | package routes. HostedFieldsCheckout::start() mints a session on your server
+    | and signs it into a short-lived client token; the browser presents that token
+    | as a bearer token, never your gateway credentials. CyberSource only.
+    |
+    | `secret` signs the client tokens (HS256); when it is empty the application
+    | key is used. `ttl` is how long a session and its token stay valid, in
+    | seconds: keep it short (the token is a bearer credential); values above
+    | 86400 (one day) are cut to 86400. `max_enrollments` caps the 3-D Secure
+    | enrollments one session may start. `cache` names the cache store holding
+    | 3-D Secure results, pay outcomes and locks; it must be shared by every web
+    | server and support atomic locks (null uses the default store). The pay lock
+    | is held for as long as the `http` settings above allow a charge to take,
+    | rate limiting included. With an `http.timeout` of 0 (no limit, which is
+    | also what a blank GATEWAY_HTTP_TIMEOUT gives) it is held for one day.
+    |
+    | The routes are off by default. When enabled they are served under `prefix`
+    | behind `middleware` and the package's own token, origin and CORS check. Keep
+    | the prefix out of your application's own CORS paths (config/cors.php), and
+    | keep session and CSRF middleware (the "web" group) off these routes.
+    |
+    */
+    'hosted_fields' => [
+        'secret' => env('GATEWAY_HOSTED_FIELDS_SECRET'),
+        'ttl' => (int) env('GATEWAY_HOSTED_FIELDS_TTL', 1800),
+        'max_enrollments' => (int) env('GATEWAY_HOSTED_FIELDS_MAX_ENROLLMENTS', 5),
+        'cache' => env('GATEWAY_HOSTED_FIELDS_CACHE_STORE'),
+        'routes' => [
+            'enabled' => (bool) env('GATEWAY_HOSTED_FIELDS_ROUTES', false),
+            'prefix' => env('GATEWAY_HOSTED_FIELDS_PREFIX', 'hyprpay/hosted-fields'),
+            'middleware' => ['throttle:60,1'],
         ],
     ],
 

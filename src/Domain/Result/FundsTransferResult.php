@@ -17,6 +17,11 @@ use Hyprpay\Payments\Domain\Enum\PaymentStatus;
  * {@see $reconciliationId} is the value that ties the leg to the processor's own records, so it is
  * what a support conversation about a missing transfer will turn on — keep it even when the leg
  * succeeded.
+ *
+ * When the gateway gave no outcome for the leg (the answer was lost in transit, or the gateway
+ * said it timed out before it knew), the result is {@see PaymentStatus::Pending} with
+ * `outcomeUnknown` set and `success` false. The money may or may not have moved: do not treat the
+ * leg as failed, and do not send it again or reverse its pair, until it has been reconciled.
  */
 final readonly class FundsTransferResult
 {
@@ -29,6 +34,7 @@ final readonly class FundsTransferResult
      * @param  string|null  $message  Human-readable gateway response message
      * @param  string|null  $approvalCode  Issuer approval code, when the transfer was approved
      * @param  array<string, mixed>  $raw  Raw gateway response payload
+     * @param  bool  $outcomeUnknown  True when the gateway gave no outcome, so the leg may still have been processed; the status is then Pending
      */
     public function __construct(
         public bool $success,
@@ -39,5 +45,6 @@ final readonly class FundsTransferResult
         public ?string $message = null,
         public ?string $approvalCode = null,
         public array $raw = [],
+        public bool $outcomeUnknown = false,
     ) {}
 }

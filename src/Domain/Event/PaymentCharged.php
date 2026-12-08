@@ -18,12 +18,14 @@ final readonly class PaymentCharged implements PaymentEvent
      * @param  string|null  $orderReference  Merchant order reference for correlation.
      * @param  Money  $money  Amount and currency charged.
      * @param  PaymentResult  $result  Normalized outcome of the charge.
+     * @param  string|null  $merchantTransactionId  The merchant transaction id the charge was sent with, when it had one; a hosted fields charge carries its session id. It tells two charges on one order apart when neither has a transaction id.
      */
     public function __construct(
         public GatewayName $gateway,
         public ?string $orderReference,
         public Money $money,
         public PaymentResult $result,
+        public ?string $merchantTransactionId = null,
     ) {}
 
     public function gateway(): GatewayName

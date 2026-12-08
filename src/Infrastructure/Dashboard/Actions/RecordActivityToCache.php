@@ -17,6 +17,11 @@ use Illuminate\Contracts\Cache\Repository;
  * migration. New records are prepended and the tail beyond `limit` is dropped, so the
  * paired {@see RecentActivityFromCache}
  * read already returns newest-first. Only PII-safe fields are stored, serialised to primitives.
+ *
+ * A record that repeats a charge outcome still in the buffer
+ * ({@see PaymentActivityRecord::repeats()}) is not recorded again, so a charge event dispatched
+ * twice for the same charge shows once. Only the records still in the buffer are compared: a
+ * repeat of one already pushed out past the limit is recorded again.
  */
 final readonly class RecordActivityToCache implements RecordsPaymentActivity
 {
@@ -38,9 +43,35 @@ final readonly class RecordActivityToCache implements RecordsPaymentActivity
         $stored = $this->store()->get($this->key, []);
         $rows = is_array($stored) ? array_values(array_filter($stored, is_array(...))) : [];
 
+        if ($this->holds($rows, $record)) {
+            return;
+        }
+
         array_unshift($rows, $record->toArray());
 
         $this->store()->forever($this->key, array_slice($rows, 0, max(1, $this->limit)));
+    }
+
+    /**
+     * Whether the buffer already holds the charge outcome this record announces ({@see PaymentActivityRecord::repeats()}).
+     *
+     * @param  list<array<array-key, mixed>>  $rows  The buffered records, as stored.
+     */
+    private function holds(array $rows, PaymentActivityRecord $record): bool
+    {
+        if (! $record->identifiesCharge()) {
+            return false;
+        }
+
+        foreach ($rows as $row) {
+            $stored = PaymentActivityRecord::fromArray($row);
+
+            if ($stored instanceof PaymentActivityRecord && $record->repeats($stored)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

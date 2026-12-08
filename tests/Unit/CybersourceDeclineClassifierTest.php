@@ -2,11 +2,16 @@
 
 declare(strict_types=1);
 
+use Hyprpay\Payments\Domain\Command\ChargeRequest;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Enum\SubscriptionStatus;
 use Hyprpay\Payments\Domain\Result\PaymentResult;
 use Hyprpay\Payments\Domain\Result\SubscriptionResult;
+use Hyprpay\Payments\Domain\ValueObject\Money;
+use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\CybersourceUnifiedCheckoutGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\DeclineClassifier;
+use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\DeclineOutcome;
+use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
 
 it('marks a permanent decline reason as not retryable', function (): void {
     $outcome = DeclineClassifier::classify([
@@ -149,4 +154,37 @@ it('classifies a failed subscription rebill straight from a verified webhook pay
 
     expect($outcome->isPermanent)->toBeTrue()
         ->and($outcome->isRetryable())->toBeFalse();
+});
+
+it('reads a charge whose outcome is unknown as not retryable, and asks the payer not to pay again', function (Closure $answer): void {
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), $answer()))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1'));
+
+    $outcome = DeclineClassifier::fromResult($result);
+
+    expect($result->outcomeUnknown)->toBeTrue()
+        ->and($outcome->reason)->toBe(DeclineOutcome::UNKNOWN_OUTCOME)
+        ->and($outcome->isPermanent)->toBeFalse()
+        ->and($outcome->isRetryable())->toBeFalse()
+        ->and($outcome->isPartialAuthorization)->toBeFalse()
+        ->and($outcome->customerMessage())->toBe('We are still confirming your payment. Please do not pay again; we will let you know once it is confirmed.');
+})->with([
+    'a duplicate answer' => [static fn (): FakeHttpClient => (new FakeHttpClient)->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'DUPLICATE_REQUEST', 'message' => 'Duplicate request'], 400)],
+    'a processor timeout reported as a decline' => [static fn (): FakeHttpClient => (new FakeHttpClient)->queueJson(['id' => 'PAY7', 'status' => 'DECLINED', 'errorInformation' => ['reason' => 'PROCESSOR_TIMEOUT']], 201)],
+]);
+
+it('keeps the transaction id and status of a charge whose outcome is unknown, to reconcile by', function (): void {
+    $result = new PaymentResult(
+        success: false,
+        status: PaymentStatus::Pending,
+        transactionId: 'PAY7',
+        raw: ['id' => 'PAY7', 'status' => 'declined', 'errorInformation' => ['reason' => 'PROCESSOR_TIMEOUT']],
+        outcomeUnknown: true,
+    );
+
+    $outcome = DeclineClassifier::fromResult($result);
+
+    expect($outcome->reason)->toBe(DeclineOutcome::UNKNOWN_OUTCOME)
+        ->and($outcome->transactionId)->toBe('PAY7')
+        ->and($outcome->status)->toBe('DECLINED');
 });

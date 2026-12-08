@@ -9,6 +9,7 @@ use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Event\AuthorizationReversed;
 use Hyprpay\Payments\Domain\Event\CheckoutSessionCreated;
 use Hyprpay\Payments\Domain\Event\DccRateQuoted;
+use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
 use Hyprpay\Payments\Domain\Event\InstrumentVaulted;
 use Hyprpay\Payments\Domain\Event\PayerAuthenticationEciRejected;
 use Hyprpay\Payments\Domain\Event\PayerAuthenticationEnrolled;
@@ -52,9 +53,25 @@ final readonly class RecordingPaymentEventListener
 
     /**
      * Handle any payment event by recording its normalised activity entry.
+     *
+     * A {@see HostedFieldsCharged} whose charge the driver answered is skipped: the
+     * {@see PaymentCharged} dispatched for the same charge already recorded it, and the two are
+     * different operations, so the store would append a row (and a payment, when it took the
+     * money) for each and count the charge twice. A charge the gateway gave no outcome for is
+     * answered too: the driver returns it as Pending, which never marks the order paid. One the
+     * driver did not answer (it raised an error) has no PaymentCharged, so it is recorded.
+     *
+     * The same event dispatched again for the same charge (the hosted fields checkout does so
+     * while another listener keeps failing on it) is handed to the store again, and the
+     * package's database and cache stores record it once
+     * ({@see PaymentActivityRecord::repeats()}).
      */
     public function handle(PaymentEvent $event): void
     {
+        if ($event instanceof HostedFieldsCharged && $event->answered) {
+            return;
+        }
+
         $this->activity->record($this->toRecord($event));
     }
 
@@ -69,7 +86,8 @@ final readonly class RecordingPaymentEventListener
         $calls = $this->apiResponses?->take() ?? [];
 
         return match (true) {
-            $event instanceof PaymentCharged => PaymentActivityRecord::make($operation, $gateway, $event->result->status, $event->result->success, $event->orderReference, $event->result->transactionId, null, $event->money, $when, $calls),
+            $event instanceof PaymentCharged => PaymentActivityRecord::make($operation, $gateway, $event->result->status, $event->result->success, $event->orderReference, $event->result->transactionId, $event->merchantTransactionId, $event->money, $when, $calls),
+            $event instanceof HostedFieldsCharged => PaymentActivityRecord::make($operation, $gateway, $event->result->status, $event->result->success, $event->orderReference, $event->result->transactionId, $event->sessionId, $event->money, $when, $calls),
             $event instanceof PaymentCaptured => PaymentActivityRecord::make($operation, $gateway, $event->result->status, $event->result->success, $event->orderReference, $event->result->transactionId, $event->transactionId, $event->money, $when, $calls),
             $event instanceof AuthorizationReversed => PaymentActivityRecord::make($operation, $gateway, $event->result->status, $event->result->success, $event->orderReference, $event->result->transactionId, $event->transactionId, $event->money, $when, $calls),
             $event instanceof PaymentVoided => PaymentActivityRecord::make($operation, $gateway, $event->result->status, $event->result->success, $event->orderReference, $event->result->transactionId, $event->transactionId, null, $when, $calls),
@@ -94,7 +112,8 @@ final readonly class RecordingPaymentEventListener
      * These legs move no money, so neither Authorized nor Captured fits: a leg that succeeded
      * leaves the payment in flight (Pending), and one that failed ended it (Failed). Pending
      * counts as successful in the dashboard's rate, which is the reading an operator wants —
-     * the step did what it was asked.
+     * the step did what it was asked. It never marks the order paid
+     * ({@see PaymentActivityRecord::isPaid()}), since no money was taken.
      */
     private function legStatus(bool $success): PaymentStatus
     {

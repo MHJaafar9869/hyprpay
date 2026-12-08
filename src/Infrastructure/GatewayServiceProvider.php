@@ -38,9 +38,13 @@ use Hyprpay\Payments\Infrastructure\Dashboard\Queries\RecentLogEntries;
 use Hyprpay\Payments\Infrastructure\Events\LaravelEventDispatcher;
 use Hyprpay\Payments\Infrastructure\Events\LoggingPaymentEventListener;
 use Hyprpay\Payments\Infrastructure\Events\RecordingPaymentEventListener;
+use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
+use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
 use Hyprpay\Payments\Infrastructure\Http\ApiResponseRecorder;
+use Hyprpay\Payments\Infrastructure\Http\Controllers\HostedFieldsController;
 use Hyprpay\Payments\Infrastructure\Http\LaravelHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\LoggingHttpClient;
+use Hyprpay\Payments\Infrastructure\Http\Middleware\AuthenticateHostedFieldsSession;
 use Hyprpay\Payments\Infrastructure\Http\Middleware\AuthorizeDashboard;
 use Hyprpay\Payments\Infrastructure\Http\RateLimitingHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\RecordingHttpClient;
@@ -49,6 +53,7 @@ use Hyprpay\Payments\Infrastructure\Support\Value;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
+use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Events\Dispatcher as EventsDispatcher;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Database\ConnectionResolverInterface;
@@ -71,6 +76,11 @@ use Psr\Log\LoggerInterface;
 final class GatewayServiceProvider extends ServiceProvider
 {
     /**
+     * Seconds a hosted fields pay lock outlives the longest the transport can take on a charge.
+     */
+    private const HOSTED_FIELDS_LOCK_MARGIN_SECONDS = 30;
+
+    /**
      * Register SDK bindings: merge config and bind the HTTP client, credential
      * resolver, and the gateway factory singleton into the container.
      */
@@ -90,14 +100,14 @@ final class GatewayServiceProvider extends ServiceProvider
 
             $transport = new LaravelHttpClient(
                 $app->make(HttpFactory::class),
-                Value::int($config->get('gateway.http.timeout'), 30),
+                self::httpTimeoutSeconds($config),
             );
 
             if (Value::bool($config->get('gateway.http.rate_limit'))) {
                 $transport = new RateLimitingHttpClient(
                     $transport,
-                    Value::int($config->get('gateway.http.rate_limit_max_requests'), 10),
-                    Value::int($config->get('gateway.http.rate_limit_per_seconds'), 1),
+                    self::httpRateLimitMaxRequests($config),
+                    self::httpRateLimitPerSeconds($config),
                 );
             }
 
@@ -111,8 +121,8 @@ final class GatewayServiceProvider extends ServiceProvider
 
             return new RetryingHttpClient(
                 $transport,
-                Value::int($config->get('gateway.http.retries'), 2) + 1,
-                Value::int($config->get('gateway.http.retry_base_delay_ms'), 200),
+                self::httpAttempts($config),
+                self::httpRetryBaseDelayMs($config),
                 retryableExceptions: [ConnectionException::class],
             );
         });
@@ -203,6 +213,142 @@ final class GatewayServiceProvider extends ServiceProvider
         $this->app->when(LoggingPaymentEventListener::class)
             ->needs(LoggerInterface::class)
             ->give(static fn (Application $app): LoggerInterface => self::packageLogger($app));
+
+        $this->registerHostedFields();
+    }
+
+    /**
+     * Bind the hosted card fields token signer and checkout to their configuration.
+     *
+     * The token secret falls back to the application key when no dedicated secret is set, and
+     * the checkout's state lives in the configured cache store. Like the factory, the checkout
+     * dispatches events only while `gateway.events.enabled` is on. The checkout and the routes'
+     * controller log what they handle instead of throwing (a charge error, a failing charge
+     * listener, a gateway error) to the package's log channel. The checkout's pay lock is held for as long as the HTTP
+     * transport can take to answer a charge, rate limiting included, or for a session's longest
+     * lifetime when the transport sets no timeout (see {@see hostedFieldsLockSeconds()}).
+     */
+    private function registerHostedFields(): void
+    {
+        $this->app->bind(HostedFieldsTokens::class, static function (Container $app): HostedFieldsTokens {
+            $config = $app->make(ConfigRepository::class);
+
+            return new HostedFieldsTokens(
+                Value::nullableString($config->get('gateway.hosted_fields.secret')) ?? Value::string($config->get('app.key')),
+            );
+        });
+
+        $this->app->bind(HostedFieldsCheckout::class, static function (Container $app): HostedFieldsCheckout {
+            $config = $app->make(ConfigRepository::class);
+
+            return new HostedFieldsCheckout(
+                gateways: $app->make(PaymentGatewayFactory::class),
+                tokens: $app->make(HostedFieldsTokens::class),
+                cache: $app->make(CacheFactory::class)->store(Value::nullableString($config->get('gateway.hosted_fields.cache'))),
+                events: Value::bool($config->get('gateway.events.enabled', true)) ? $app->make(EventDispatcher::class) : null,
+                ttlSeconds: Value::int($config->get('gateway.hosted_fields.ttl'), 1800),
+                payLockSeconds: self::hostedFieldsLockSeconds($config),
+                maxEnrollments: Value::int($config->get('gateway.hosted_fields.max_enrollments'), 5),
+                logger: self::packageLogger($app),
+            );
+        });
+
+        $this->app->when(HostedFieldsController::class)
+            ->needs(LoggerInterface::class)
+            ->give(static fn (Container $app): LoggerInterface => self::packageLogger($app));
+    }
+
+    /**
+     * How long a hosted fields charge may hold its pay lock, from the HTTP transport settings.
+     *
+     * Read from the same settings the {@see RetryingHttpClient} and the
+     * {@see RateLimitingHttpClient} are built with ({@see httpTimeoutSeconds()},
+     * {@see httpAttempts()}, {@see httpRetryBaseDelayMs()}, {@see httpRateLimitWaitSeconds()}).
+     * The retry client makes up to that many attempts of up to the timeout each, and sleeps
+     * `baseDelayMs * 2^(n-1)` after failed attempt n whenever another attempt follows, so the
+     * attempts - 1 sleeps add up to `baseDelayMs * (2^(attempts-1) - 1)`. With rate limiting on,
+     * each attempt may also wait for the limiter first. The lock covers all of that plus a margin
+     * for the work around the call (the cache writes and the event listeners), so it cannot
+     * expire while a charge is still waiting on the gateway.
+     *
+     * A timeout of 0 or less (a blank `GATEWAY_HTTP_TIMEOUT` reads as 0) sets no read timeout, so
+     * an attempt has no upper bound. The lock is then held for
+     * {@see HostedFieldsCheckout::MAX_TTL_SECONDS}, the longest a session can live: by the time
+     * it expires, the session has expired too, and an expired session with no outcome is never
+     * charged. A process killed mid-charge (a web server's own request timeout, say) leaves the
+     * session refused as in progress until then; settle that order by its reference.
+     */
+    private static function hostedFieldsLockSeconds(ConfigRepository $config): int
+    {
+        $timeout = self::httpTimeoutSeconds($config);
+
+        if ($timeout <= 0) {
+            return HostedFieldsCheckout::MAX_TTL_SECONDS;
+        }
+
+        $attempts = self::httpAttempts($config);
+        $backoffMs = self::httpRetryBaseDelayMs($config) * ((2 ** ($attempts - 1)) - 1);
+
+        return ($timeout + self::httpRateLimitWaitSeconds($config)) * $attempts
+            + (int) ceil($backoffMs / 1000)
+            + self::HOSTED_FIELDS_LOCK_MARGIN_SECONDS;
+    }
+
+    /**
+     * The longest the rate limiter can hold back one attempt, in whole seconds; 0 when `gateway.http.rate_limit` is off.
+     *
+     * The {@see RateLimitingHttpClient} refills `max_requests` tokens every `per_seconds`, and an
+     * attempt that finds the bucket empty waits for one token: at most `per_seconds / max_requests`.
+     */
+    private static function httpRateLimitWaitSeconds(ConfigRepository $config): int
+    {
+        if (! Value::bool($config->get('gateway.http.rate_limit'))) {
+            return 0;
+        }
+
+        return (int) ceil(self::httpRateLimitPerSeconds($config) / self::httpRateLimitMaxRequests($config));
+    }
+
+    /**
+     * Requests the rate limiter admits per window (`gateway.http.rate_limit_max_requests`, 10 by default), at least 1.
+     */
+    private static function httpRateLimitMaxRequests(ConfigRepository $config): int
+    {
+        return max(1, Value::int($config->get('gateway.http.rate_limit_max_requests'), 10));
+    }
+
+    /**
+     * Length of the rate limiter's window in seconds (`gateway.http.rate_limit_per_seconds`, 1 by default), at least 1.
+     */
+    private static function httpRateLimitPerSeconds(ConfigRepository $config): int
+    {
+        return max(1, Value::int($config->get('gateway.http.rate_limit_per_seconds'), 1));
+    }
+
+    /**
+     * Seconds the HTTP transport waits for one attempt (`gateway.http.timeout`, 30 by default).
+     */
+    private static function httpTimeoutSeconds(ConfigRepository $config): int
+    {
+        return Value::int($config->get('gateway.http.timeout'), 30);
+    }
+
+    /**
+     * Attempts the HTTP transport makes at most: the first one and `gateway.http.retries` retries (2 by default).
+     *
+     * A negative retry count makes one attempt, as no retries would.
+     */
+    private static function httpAttempts(ConfigRepository $config): int
+    {
+        return max(0, Value::int($config->get('gateway.http.retries'), 2)) + 1;
+    }
+
+    /**
+     * Milliseconds the HTTP transport backs off before its first retry (`gateway.http.retry_base_delay_ms`, 200 by default), doubled before each later one.
+     */
+    private static function httpRetryBaseDelayMs(ConfigRepository $config): int
+    {
+        return Value::int($config->get('gateway.http.retry_base_delay_ms'), 200);
     }
 
     /**
@@ -229,7 +375,7 @@ final class GatewayServiceProvider extends ServiceProvider
      * Resolve the PSR-3 logger the SDK writes to — the configured channel, or the
      * dedicated daily "hyprpay" channel.
      */
-    private static function packageLogger(Application $app): LoggerInterface
+    private static function packageLogger(Container $app): LoggerInterface
     {
         $channel = $app->make(ConfigRepository::class)->get('gateway.logging.channel');
         $name = is_string($channel) && $channel !== '' ? $channel : 'hyprpay';
@@ -246,8 +392,9 @@ final class GatewayServiceProvider extends ServiceProvider
     }
 
     /**
-     * Register the payment-event listeners and mount the dashboard (when enabled), then —
-     * in the console — publish the package assets and register the reconciliation commands.
+     * Register the payment-event listeners and mount the dashboard and the hosted card fields
+     * routes (each when enabled); in the console, also publish the package assets and register
+     * the reconciliation commands.
      */
     public function boot(): void
     {
@@ -262,6 +409,7 @@ final class GatewayServiceProvider extends ServiceProvider
         }
 
         $this->bootDashboard($config);
+        $this->bootHostedFields($config);
         $this->bootActivityStore($config);
 
         if (! $this->app->runningInConsole()) {
@@ -345,11 +493,46 @@ final class GatewayServiceProvider extends ServiceProvider
      */
     private function dashboardMiddleware(ConfigRepository $config): array
     {
-        $middleware = $config->get('gateway.dashboard.middleware', ['web']);
+        return $this->configuredMiddleware($config, 'gateway.dashboard.middleware', ['web']);
+    }
+
+    /**
+     * Mount the hosted card fields routes when enabled.
+     *
+     * The host's middleware runs first (rate limiting, by default), then
+     * AuthenticateHostedFieldsSession verifies the client token and origin and answers CORS.
+     */
+    private function bootHostedFields(ConfigRepository $config): void
+    {
+        if (! Value::bool($config->get('gateway.hosted_fields.routes.enabled'))) {
+            return;
+        }
+
+        Route::group([
+            'prefix' => Value::string($config->get('gateway.hosted_fields.routes.prefix'), 'hyprpay/hosted-fields'),
+            'as' => 'hyprpay.hosted-fields.',
+            'middleware' => [
+                ...$this->configuredMiddleware($config, 'gateway.hosted_fields.routes.middleware', []),
+                AuthenticateHostedFieldsSession::class,
+            ],
+        ], function (): void {
+            $this->loadRoutesFrom(__DIR__.'/../../routes/hosted-fields.php');
+        });
+    }
+
+    /**
+     * Resolve a host-configured middleware list, falling back to the default when it is not a list.
+     *
+     * @param  list<string>  $default
+     * @return list<string>
+     */
+    private function configuredMiddleware(ConfigRepository $config, string $key, array $default): array
+    {
+        $middleware = $config->get($key, $default);
 
         return is_array($middleware)
             ? array_values(array_map(static fn (mixed $item): string => Value::string($item), $middleware))
-            : ['web'];
+            : $default;
     }
 
     /**

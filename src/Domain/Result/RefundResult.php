@@ -12,6 +12,11 @@ use Hyprpay\Payments\Domain\Enum\PaymentStatus;
  * Returned by the gateway's refund operation, exposing a success flag, a normalised
  * {@see PaymentStatus}, the resulting refund id, and any gateway response code and
  * message.
+ *
+ * When the gateway gave no outcome for the refund (the answer was lost in transit, or the
+ * gateway said it timed out before it knew), the result is {@see PaymentStatus::Pending} with
+ * `outcomeUnknown` set and `success` false. The money may or may not have gone back: do not
+ * treat the refund as failed and do not send it again until it has been reconciled.
  */
 final readonly class RefundResult
 {
@@ -22,6 +27,7 @@ final readonly class RefundResult
      * @param  string|null  $code  Gateway response/status code
      * @param  string|null  $message  Human-readable gateway response message
      * @param  array<string, mixed>  $raw  Raw gateway response payload
+     * @param  bool  $outcomeUnknown  True when the gateway gave no outcome, so the refund may still have been processed; the status is then Pending
      */
     public function __construct(
         public bool $success,
@@ -30,5 +36,6 @@ final readonly class RefundResult
         public ?string $code = null,
         public ?string $message = null,
         public array $raw = [],
+        public bool $outcomeUnknown = false,
     ) {}
 }
