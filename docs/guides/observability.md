@@ -106,7 +106,7 @@ built-in `RecordingPaymentEventListener` writes every payment event to four tabl
 
 | Table | Holds |
 | --- | --- |
-| `payment_attempts` | One row for every event. This is the activity log the dashboard reads. |
+| `payment_attempts` | One row for every event, except a charge outcome the store already holds, which is not recorded twice. This is the activity log the dashboard reads. |
 | `payments` | The money ledger: one row per authorization or sale, keyed by gateway and the gateway's transaction id. |
 | `invoices` | One row per order (gateway and order reference): its latest status, its amount, and whether it was paid. |
 | `webhooks` | One row for every received webhook. |
