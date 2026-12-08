@@ -499,10 +499,11 @@ transaction-search lookup. A wallet result (Apple Pay / Google Pay) yields no re
 credential, flagged via `OrchestratedPaymentResult::$isWallet`.
 
 When you authorize first (`charge` with `capture: false`) and call `capture` later, CyberSource
-answers a capture it accepted with `PENDING`: the capture was submitted for settlement, and the
-settlement batch completes it without you. `capture` reports that answer as `Captured` with
-`success` `true`, so the capture alone marks the order paid. A capture whose outcome CyberSource
-did not give is still `Pending` with `outcomeUnknown` `true` (see **Undoing a request whose reply
+answers a capture it accepted with `PENDING`: the capture was submitted for settlement, and
+settlement normally completes it without you. `capture` reports that answer as `Captured` with
+`success` `true`, so the capture alone marks the order paid. If settlement later rejects the
+capture, that shows up in a transaction search or a webhook, not in this result. A capture whose
+outcome CyberSource did not give is still `Pending` with `outcomeUnknown` `true` (see **Undoing a request whose reply
 never arrived** below).
 
 For a lighter-weight, build-your-own card form there is also **Flex Microform**:
@@ -843,6 +844,13 @@ if ($result->outcomeUnknown) {
     // merchantTransactionId, before you mark it failed or charge again.
 }
 ```
+
+A void or reversal left pending is settled the same way: look the transaction up before you send
+the call again. Read the original with `getTransaction($transactionId)`, or search by its reference
+with `listTransactionsByReference($reference)`, and check whether it is already voided or reversed.
+Sending the call again under the same `idempotencyKey` is safe, because CyberSource deduplicates it
+by that key. If the first call did arrive, though, the answer is a duplicate, which reads as unknown
+again, so the lookup is what tells you the outcome.
 
 The automatic retries (`gateway.http.retries`) re-send a call that moves money only when it
 carries an idempotency key, which CyberSource deduplicates it by. The key is the request's
