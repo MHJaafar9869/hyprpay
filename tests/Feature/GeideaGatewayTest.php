@@ -17,6 +17,7 @@ use Hyprpay\Payments\Domain\Enum\WalletType;
 use Hyprpay\Payments\Domain\Exception\GatewayRequestException;
 use Hyprpay\Payments\Domain\Exception\UnsupportedOperationException;
 use Hyprpay\Payments\Domain\Http\HttpRequest;
+use Hyprpay\Payments\Domain\Http\HttpResponse;
 use Hyprpay\Payments\Domain\Result\CheckoutSession;
 use Hyprpay\Payments\Domain\Result\PaymentResult;
 use Hyprpay\Payments\Domain\Result\TransactionSnapshot;
@@ -26,16 +27,19 @@ use Hyprpay\Payments\Domain\ValueObject\EncryptedWalletToken;
 use Hyprpay\Payments\Domain\ValueObject\GatewayCredentials;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaAgreementType;
+use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaEndpoint;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaPaymentOperation;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaAgreement;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaCard;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaCardChargeRequest;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaCheckoutOptions;
+use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaClient;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaSavedCard;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaSignature;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\UnsupportedGeideaAmount;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
+use Hyprpay\Payments\Infrastructure\Http\RetryingHttpClient;
 
 /**
  * Obviously fake credentials for the Egyptian platform: public key as merchant id, API password as secret.
@@ -848,4 +852,73 @@ it('takes an agreement through the checkout options array too', function (): voi
     expect($options->agreement)->toEqual(new GeideaAgreement('agr-1', GeideaAgreementType::Recurring))
         ->and($options->operation)->toBe(GeideaPaymentOperation::PreAuthorize)
         ->and(GeideaCheckoutOptions::fromArray($options->toArray()))->toEqual($options);
+});
+
+/**
+ * The retrying transport the service provider wraps every driver in, with three attempts and no
+ * sleep between them.
+ */
+function geideaRetrying(FakeHttpClient $http): RetryingHttpClient
+{
+    return new RetryingHttpClient($http, 3, 0, sleeper: static function (int $microseconds): void {});
+}
+
+/*
+ * A call that moves money is sent once through the retrying transport, whatever Geidea answers,
+ * because Geidea takes no idempotency key; a call that moves nothing keeps its retries.
+ */
+it('sends a call that moves money once through a retrying transport, and retries the rest', function (GeideaEndpoint $endpoint): void {
+    $http = new FakeHttpClient(new HttpResponse(504, ''));
+    $client = new GeideaClient(geideaRetrying($http), geideaCredentials());
+
+    $endpoint === GeideaEndpoint::Order ? $client->read($endpoint) : $client->send($endpoint, ['orderId' => 'ord-123']);
+
+    expect($http->requestCount())->toBe($endpoint->movesMoney() ? 1 : 3)
+        ->and($http->lastRequest()?->replayable)->toBe(! $endpoint->movesMoney());
+})->with(GeideaEndpoint::cases());
+
+// The money endpoints are exactly the ones that pay, capture, cancel, void or refund.
+it('counts paying, capturing, cancelling, voiding and refunding as moving money, and nothing else', function (): void {
+    $moving = array_values(array_filter(GeideaEndpoint::cases(), static fn (GeideaEndpoint $endpoint): bool => $endpoint->movesMoney()));
+
+    expect($moving)->toBe([
+        GeideaEndpoint::Pay,
+        GeideaEndpoint::PayWithToken,
+        GeideaEndpoint::ApplePay,
+        GeideaEndpoint::Capture,
+        GeideaEndpoint::Cancel,
+        GeideaEndpoint::Void,
+        GeideaEndpoint::Refund,
+    ]);
+});
+
+/*
+ * A refund answered 504 may still have been made, so the driver neither sends it again nor reads it
+ * as done; the second, successful answer queued behind it is never asked for.
+ */
+it('does not refund twice through a retrying transport when the first answer is a 504', function (): void {
+    $http = (new FakeHttpClient)
+        ->queue(new HttpResponse(504, ''))
+        ->queueJson(geideaOrderAnswer(['detailedStatus' => 'PartiallyRefunded']));
+
+    $result = (new GeideaGateway(geideaCredentials(), geideaRetrying($http)))
+        ->refund(new RefundRequest(transactionId: 'ord-123', money: Money::minor(5000, 'EGP')));
+
+    expect($http->requestCount())->toBe(1)
+        ->and($result->success)->toBeFalse()
+        ->and($result->status)->toBe(PaymentStatus::Pending);
+});
+
+// A capture answered 504 is likewise sent once and held as pending.
+it('does not capture twice through a retrying transport when the first answer is a 504', function (): void {
+    $http = (new FakeHttpClient)
+        ->queue(new HttpResponse(504, ''))
+        ->queueJson([]);
+
+    $result = (new GeideaGateway(geideaCredentials(), geideaRetrying($http)))
+        ->capture(new CaptureRequest(transactionId: 'ord-123', money: Money::minor(5000, 'EGP')));
+
+    expect($http->requestCount())->toBe(1)
+        ->and($result->success)->toBeFalse()
+        ->and($result->status)->toBe(PaymentStatus::Pending);
 });

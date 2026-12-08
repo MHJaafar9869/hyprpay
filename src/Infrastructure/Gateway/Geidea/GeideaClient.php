@@ -24,7 +24,9 @@ use Throwable;
  * Null means no answer: the request never completed, Geidea failed on its own side (5xx), or what came
  * back was not JSON. A 4xx carrying Geidea's JSON is an answer and is returned like a 2xx, because that
  * is where Geidea puts its refusals and their codes. Calls that move money are sent once: Geidea
- * documents no idempotency key and promises nothing about a repeated capture, void or refund.
+ * documents no idempotency key and promises nothing about a repeated capture, void or refund, so a
+ * request to an endpoint whose {@see GeideaEndpoint::movesMoney()} is true is marked not replayable,
+ * and a retrying transport never sends it again once it may have reached Geidea.
  */
 final readonly class GeideaClient
 {
@@ -58,7 +60,7 @@ final readonly class GeideaClient
      */
     public function send(GeideaEndpoint $endpoint, array $body): ?GeideaReply
     {
-        return $this->dispatch('POST', $this->url($endpoint), $this->encode($body));
+        return $this->dispatch('POST', $this->url($endpoint), $this->encode($body), ! $endpoint->movesMoney());
     }
 
     /**
@@ -70,13 +72,15 @@ final readonly class GeideaClient
     {
         $url = $this->url($endpoint).$suffix.($query === [] ? '' : '?'.http_build_query($query));
 
-        return $this->dispatch('GET', $url, null);
+        return $this->dispatch('GET', $url, null, true);
     }
 
     /**
      * Send the request and decode the answer, treating a transport failure as no answer.
+     *
+     * @param  bool  $replayable  Whether a retrying transport may send the request again; false for a call that moves money.
      */
-    private function dispatch(string $method, string $url, ?string $body): ?GeideaReply
+    private function dispatch(string $method, string $url, ?string $body, bool $replayable): ?GeideaReply
     {
         $headers = [
             'Authorization' => 'Basic '.base64_encode($this->credentials->merchantId.':'.$this->credentials->sharedSecret),
@@ -85,7 +89,7 @@ final readonly class GeideaClient
         ];
 
         try {
-            $response = $this->http->send(new HttpRequest($method, $url, $headers, $body));
+            $response = $this->http->send(new HttpRequest($method, $url, $headers, $body, $replayable));
         } catch (Throwable) {
             return null;
         }
