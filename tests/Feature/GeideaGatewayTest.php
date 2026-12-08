@@ -40,6 +40,7 @@ use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaSignature;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\UnsupportedGeideaAmount;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\RetryingHttpClient;
+use InvalidArgumentException;
 
 /**
  * Obviously fake credentials for the Egyptian platform: public key as merchant id, API password as secret.
@@ -146,6 +147,30 @@ it('opens a hosted session with an exact two-decimal amount and a signed body', 
         ->and($body['appearance'])->toBe(['merchant' => ['name' => 'Test Shop']])
         ->and($body['hideWallets'])->toBe(['google-pay']);
 });
+
+it('keeps payer text that looks like the amount placeholder a string and the body valid JSON', function (): void {
+    $http = (new FakeHttpClient)->queueJson(geideaSessionAnswer());
+
+    geideaGateway($http)->createCheckoutSession(new CheckoutSessionRequest(
+        money: Money::minor(100, 'EGP'),
+        orderReference: 'ORDER-1',
+        returnUrl: 'https://shop.example.test/return',
+        customer: new Customer(email: 'payer@example.test', firstName: '__GEIDEA_AMOUNT_1.00__', lastName: 'x","amount":"__GEIDEA_AMOUNT_1.00__'),
+    ));
+
+    $raw = (string) $http->lastRequest()?->body;
+    $body = geideaBody($http, 0);
+
+    expect(json_validate($raw))->toBeTrue()
+        ->and($raw)->toContain('"amount":1.00,')
+        ->and($body['amount'])->toBe(1.0)
+        ->and($body['customer']['firstName'])->toBe('__GEIDEA_AMOUNT_1.00__')
+        ->and($body['customer']['lastName'])->toBe('x","amount":"__GEIDEA_AMOUNT_1.00__');
+});
+
+it('refuses an unknown agreement type in the checkout options array', function (): void {
+    GeideaCheckoutOptions::fromArray(['agreement_id' => 'agr-1', 'agreement_type' => 'monthly']);
+})->throws(InvalidArgumentException::class, "Unknown Geidea agreement type 'monthly'");
 
 it('sends the same bytes for the same request, so a retry is identical', function (): void {
     $send = function (): string {

@@ -10,6 +10,7 @@ use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaAgreementType;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaInitiatedBy;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaPaymentOperation;
 use Hyprpay\Payments\Infrastructure\Support\Value;
+use InvalidArgumentException;
 
 /**
  * Typed checkout options for a Geidea hosted-page session.
@@ -66,12 +67,27 @@ final readonly class GeideaCheckoutOptions implements CheckoutOptions
             tokenId: Value::nullableString($options['token_id'] ?? null),
             agreement: blank($agreementId) ? null : new GeideaAgreement(
                 $agreementId,
-                GeideaAgreementType::tryFrom(strtoupper(Value::string($options['agreement_type'] ?? null))) ?? GeideaAgreementType::Unscheduled,
+                self::agreementType(Value::nullableString($options['agreement_type'] ?? null)),
             ),
             merchantName: Value::nullableString($options['merchant_name'] ?? null),
             hiddenWallets: array_values(array_map(Value::string(...), is_array($options['hidden_wallets'] ?? null) ? $options['hidden_wallets'] : [])),
             uiMode: Value::nullableString($options['ui_mode'] ?? null),
         );
+    }
+
+    /**
+     * The agreement type named by an option, unscheduled when none is named.
+     *
+     * @throws InvalidArgumentException When a type is named that is not a Geidea agreement type.
+     */
+    private static function agreementType(?string $type): GeideaAgreementType
+    {
+        return match (true) {
+            blank($type) => GeideaAgreementType::Unscheduled,
+            default => GeideaAgreementType::tryFrom(strtoupper($type)) ?? throw new InvalidArgumentException(
+                "Unknown Geidea agreement type '{$type}'; use UNSCHEDULED or RECURRING.",
+            ),
+        };
     }
 
     /**

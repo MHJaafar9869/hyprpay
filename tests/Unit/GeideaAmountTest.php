@@ -80,3 +80,10 @@ it('brings a reported amount back as SDK money in minor units', function (): voi
         ->and($amount->toMoney()->scale)->toBe(2)
         ->and($amount->toMoney()->toDecimalString())->toBe('123.45');
 });
+
+it('splices only the amount keys, leaving the same text under any other key a string', function (): void {
+    $token = GeideaAmount::fromMoney(Money::minor(100, 'EGP'))->jsonToken();
+    $json = GeideaAmount::spliceInto((string) json_encode(['amount' => $token, 'captureAmount' => $token, 'refundAmount' => $token, 'note' => $token, 'text' => 'a"'.$token]));
+
+    expect($json)->toBe('{"amount":1.00,"captureAmount":1.00,"refundAmount":1.00,"note":"__GEIDEA_AMOUNT_1.00__","text":"a\"__GEIDEA_AMOUNT_1.00__"}');
+});
