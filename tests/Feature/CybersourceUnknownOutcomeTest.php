@@ -210,6 +210,21 @@ it('does not read a processor timeout in a 2xx answer as a decline', function ()
         ->and($result->code)->toBe('PROCESSOR_TIMEOUT');
 });
 
+it('keeps a capture answered pending with a processor timeout as an unknown outcome', function (): void {
+    $http = (new FakeHttpClient)->queueJson([
+        'id' => 'cap_1',
+        'status' => 'PENDING',
+        'errorInformation' => ['reason' => 'PROCESSOR_TIMEOUT'],
+    ], 201);
+
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->capture(new CaptureRequest(transactionId: 'auth_1', money: Money::minor(2500, 'USD')));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->success)->toBeFalse()
+        ->and($result->outcomeUnknown)->toBeTrue();
+});
+
 it('keeps a real decline and a rejected request as they were', function (): void {
     $http = (new FakeHttpClient)
         ->queueJson(['id' => 't1', 'status' => 'DECLINED', 'errorInformation' => ['reason' => 'INSUFFICIENT_FUND']], 201)

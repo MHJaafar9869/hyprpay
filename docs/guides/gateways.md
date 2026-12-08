@@ -498,6 +498,13 @@ outcome plus the reusable TMS token — making no `/pts/v2/payments` call and no
 transaction-search lookup. A wallet result (Apple Pay / Google Pay) yields no reusable
 credential, flagged via `OrchestratedPaymentResult::$isWallet`.
 
+When you authorize first (`charge` with `capture: false`) and call `capture` later, CyberSource
+answers a capture it accepted with `PENDING`: the capture was submitted for settlement, and the
+settlement batch completes it without you. `capture` reports that answer as `Captured` with
+`success` `true`, so the capture alone marks the order paid. A capture whose outcome CyberSource
+did not give is still `Pending` with `outcomeUnknown` `true` (see **Undoing a request whose reply
+never arrived** below).
+
 For a lighter-weight, build-your-own card form there is also **Flex Microform**:
 `createMicroformSession` mints a Microform v2 capture context (`POST /microform/v2/sessions`)
 that configures only the secure card fields — the browser origins allowed to launch Microform

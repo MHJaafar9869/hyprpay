@@ -367,17 +367,24 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * Captures a previously authorized payment identified by the request's
      * transaction id, returning the mapped PaymentResult.
      *
+     * CyberSource answers a capture it accepted with `PENDING`: the capture was submitted for
+     * settlement. That answer comes back Captured with `success` true ({@see toCaptureResult()}).
+     *
      * A capture whose outcome CyberSource did not give comes back pending with
-     * `outcomeUnknown` set rather than failed (see {@see settle()}).
+     * `outcomeUnknown` set rather than failed (see {@see settleWith()}).
      */
     public function capture(CaptureRequest $request): PaymentResult
     {
-        return $this->settle(fn (): array => $this->client->post(
-            CybersourceEndpoint::Captures->path($request->transactionId),
-            CapturePayload::build($request),
-            'capture',
-            $request->idempotencyKey,
-        ), 'capture');
+        return $this->settleWith(
+            fn (): array => $this->client->post(
+                CybersourceEndpoint::Captures->path($request->transactionId),
+                CapturePayload::build($request),
+                'capture',
+                $request->idempotencyKey,
+            ),
+            $this->toCaptureResult(...),
+            fn (array $response): PaymentResult => $this->unknownOutcomeResult('capture', $response),
+        );
     }
 
     /**
@@ -2200,6 +2207,33 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             message: $this->message($response),
             raw: $response,
         );
+    }
+
+    /**
+     * Maps a CyberSource capture JSON response into a PaymentResult DTO.
+     *
+     * CyberSource answers a capture it accepted with `PENDING`: the capture was submitted for
+     * settlement, and the settlement batch that follows is not something the merchant waits on.
+     * That answer reads as {@see PaymentStatus::Captured} with `success` true, so the capture
+     * alone marks an order paid. Any other answer is mapped by {@see toPaymentResult()}. A capture
+     * with no known outcome never reaches this mapper: {@see settleWith()} holds it as pending.
+     *
+     * @param  array<string, mixed>  $response  Decoded CyberSource capture response body.
+     */
+    private function toCaptureResult(array $response): PaymentResult
+    {
+        $result = $this->toPaymentResult($response);
+
+        return $this->statusString($response) === CybersourceTransactionStatus::Pending->value
+            ? new PaymentResult(
+                success: true,
+                status: PaymentStatus::Captured,
+                transactionId: $result->transactionId,
+                code: $result->code,
+                message: $result->message,
+                raw: $result->raw,
+            )
+            : $result;
     }
 
     /**
