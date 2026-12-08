@@ -18,15 +18,18 @@ use Throwable;
  *
  * Folds the record into its `invoices` row (the order, keyed by gateway + order reference —
  * current state, attempt count, paid status), appends it to the `payment_attempts` ledger
- * (the feed the dashboard reads), records a `payments` row for each successful outcome, and
- * captures webhook events in `webhooks`. Only PII-safe fields are written — never a card
+ * (the feed the dashboard reads), records a `payments` row for each outcome that took the payer's
+ * money, and captures webhook events in `webhooks`. Only PII-safe fields are written — never a card
  * number. The one exception is `payment_attempts.api_responses`, which holds the operation's
  * redacted gateway HTTP calls when API-response recording is switched on, and stays null otherwise.
  *
- * An outcome is successful only when {@see PaymentActivityRecord::isSuccessful()} says so. A call
- * whose outcome the gateway did not give (Pending, but not successful) therefore records no
- * payment and leaves its order unpaid, with its status Pending, until a later definite result for
- * the same order reference settles it either way.
+ * An outcome took money, and so records a payment and marks its order paid, only when
+ * {@see PaymentActivityRecord::isPaid()} says so: it succeeded as Authorized or Captured. A Pending
+ * record never does, whether it is a 3-D Secure leg, a redirect charge waiting on the payer, a
+ * verified webhook reporting a payment that has not completed, or a call whose outcome the gateway
+ * did not give. Its order stays unpaid, with its status Pending, until a later result for the same
+ * order reference takes the money. A refund, void or reversal records no payment either, and
+ * leaves the paid status as it found it. Once paid, an order stays paid.
  *
  * Best-effort: any database failure (a missing table, a dropped connection) is swallowed so
  * that capturing activity can never break the payment flow that produced it.
@@ -49,12 +52,12 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
         try {
             $this->connection()->transaction(function (ConnectionInterface $db) use ($record): void {
                 $now = Carbon::now();
-                $successful = $record->isSuccessful();
-                $invoiceId = $this->upsertInvoice($db, $record, $successful, $now);
+                $paid = $record->isPaid();
+                $invoiceId = $this->upsertInvoice($db, $record, $paid, $now);
 
                 $db->table($this->table('payment_attempts'))->insert($this->attemptRow($record, $invoiceId, $now));
 
-                if ($successful) {
+                if ($paid) {
                     $db->table($this->table('payments'))->insert($this->paymentRow($record, $invoiceId, $now));
                 }
 
@@ -70,8 +73,10 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
      * Fold a record into its invoice (by gateway + order reference), returning the invoice id.
      *
      * Records without an order reference are not grouped into an invoice.
+     *
+     * @param  bool  $paid  Whether the record took the payer's money ({@see PaymentActivityRecord::isPaid()}).
      */
-    private function upsertInvoice(ConnectionInterface $db, PaymentActivityRecord $record, bool $successful, Carbon $now): ?int
+    private function upsertInvoice(ConnectionInterface $db, PaymentActivityRecord $record, bool $paid, Carbon $now): ?int
     {
         if (! filled($record->orderReference)) {
             return null;
@@ -85,13 +90,13 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
 
         if ($existing !== null) {
             $current = (array) $existing;
-            $paid = ($current['paid_status'] ?? null) === 'paid' || $successful;
+            $invoicePaid = ($current['paid_status'] ?? null) === 'paid' || $paid;
             $status = $record->status?->value;
 
             $invoices->where('id', Value::int($current['id']))->update([
                 'reference_number' => $record->reference ?? $current['reference_number'],
                 'status' => $status ?? $current['status'],
-                'paid_status' => $paid ? 'paid' : 'unpaid',
+                'paid_status' => $invoicePaid ? 'paid' : 'unpaid',
                 'amount_minor' => $record->amountMinor ?? $current['amount_minor'],
                 'currency' => $record->currency ?? $current['currency'],
                 'scale' => $record->scale ?? $current['scale'],
@@ -109,7 +114,7 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
             'invoice_number' => $record->orderReference,
             'reference_number' => $record->reference,
             'status' => $record->status?->value,
-            'paid_status' => $successful ? 'paid' : 'unpaid',
+            'paid_status' => $paid ? 'paid' : 'unpaid',
             'amount_minor' => $record->amountMinor,
             'currency' => $record->currency,
             'scale' => $record->scale,
@@ -147,7 +152,7 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
     }
 
     /**
-     * The column values for one recorded (successful) payment.
+     * The column values for one recorded payment: an outcome that took the payer's money.
      *
      * @return array<string, mixed>
      */

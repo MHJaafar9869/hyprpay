@@ -151,6 +151,12 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     use VerifiesCybersourceWebhook;
     use VerifiesResultJwt;
 
+    /**
+     * The 3-D Secure status CyberSource gives an authentication that completed and authenticated
+     * the payer, the only status a result offered as proof for a charge may carry.
+     */
+    private const AUTHENTICATED_STATUS = 'AUTHENTICATION_SUCCESSFUL';
+
     private readonly CybersourceClient $client;
 
     /**
@@ -328,9 +334,13 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      *
      * A result obtained for the right token must also prove the payer was authenticated: it must
      * have succeeded (an authentication that failed, or whose ECI was only attempted or not
-     * authenticated, did not) and must not still wait on a challenge (an enrolment that asked for
-     * one proves nothing until it is validated). Otherwise its fields would be sent as if the
-     * payer had been authenticated.
+     * authenticated, did not), must not still wait on a challenge (an enrolment that asked for
+     * one proves nothing until it is validated), and its status must be
+     * {@see AUTHENTICATED_STATUS}. The status check covers a challenge that
+     * {@see PayerAuthResult::requiresChallenge()} does not see: a `PENDING_AUTHENTICATION` that
+     * carries no step-up URL, or the older shape that names the issuer's page as `acsUrl` with a
+     * `pareq`.
+     * Otherwise its fields would be sent as if the payer had been authenticated.
      *
      * A charge with no result, using the raw `consumerAuthentication` array, is not checked.
      *
@@ -348,7 +358,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             throw PaymentVerificationException::payerAuthTokenMismatch();
         }
 
-        if (! $result->success || $result->requiresChallenge()) {
+        if (! $result->success || $result->requiresChallenge() || $result->status !== self::AUTHENTICATED_STATUS) {
             throw PaymentVerificationException::payerAuthNotAuthenticated();
         }
     }
@@ -1128,6 +1138,10 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * "Ask each time before reactivating" and silently ignores it under every other setting.
      * Read `reactivationInformation` from {@see getSubscription()} first to see how many payments
      * were missed and what they total.
+     *
+     * Because reactivating can bill those cycles, the call is treated as one that moves money
+     * ({@see CybersourceEndpoint::movesMoney()}). It carries no idempotency key, so it is sent once
+     * and never re-sent after it may have reached CyberSource.
      *
      * @param  string  $subscriptionId  CyberSource subscription id to reactivate.
      * @param  bool  $processMissedPayments  Whether to bill the cycles missed during suspension.

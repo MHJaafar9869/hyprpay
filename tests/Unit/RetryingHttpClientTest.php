@@ -286,3 +286,54 @@ it('returns a later answer once the gateway gives one', function (): void {
 
     expect(retrying($inner, maxAttempts: 3, retryableExceptions: [ConnectionException::class])->send(retryRequest())->status)->toBe(201);
 });
+
+/**
+ * CyberSource's answer to a request it has already seen under the same idempotency key.
+ */
+function duplicateRequestAnswer(): HttpResponse
+{
+    return new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"DUPLICATE_REQUEST","message":"Duplicate request"}');
+}
+
+it('reports an earlier answer that may have been processed when a retry is answered as a duplicate', function (int $earlier, HttpResponse $duplicate): void {
+    $inner = sequencedOutcomes([new HttpResponse($earlier, '<html>'), $duplicate]);
+
+    $response = retrying($inner, maxAttempts: 3)->send(retryRequest());
+
+    expect($response->status)->toBe($earlier)
+        ->and($inner->attempts)->toBe(2);
+})->with([
+    'a 504 then a 409' => [504, new HttpResponse(409, '{}')],
+    'a 500 then a duplicate request' => [500, duplicateRequestAnswer()],
+]);
+
+it('reports an earlier failure that may have been processed when a retry is answered as a duplicate', function (HttpResponse $duplicate): void {
+    $inner = sequencedOutcomes([timedOutAfterSending(), $duplicate]);
+
+    expect(fn (): HttpResponse => retrying($inner, maxAttempts: 3, retryableExceptions: [ConnectionException::class])->send(retryRequest()))
+        ->toThrow(ConnectionException::class, 'cURL error 28: Operation timed out');
+
+    expect($inner->attempts)->toBe(2);
+})->with([
+    'a 409' => [new HttpResponse(409, '{}')],
+    'a duplicate request' => [duplicateRequestAnswer()],
+]);
+
+it('returns a duplicate answer to the first attempt as is', function (HttpResponse $duplicate): void {
+    $inner = sequencedOutcomes([$duplicate]);
+
+    expect(retrying($inner, maxAttempts: 3)->send(retryRequest())->status)->toBe($duplicate->status)
+        ->and($inner->attempts)->toBe(1);
+})->with([
+    'a 409' => [new HttpResponse(409, '{}')],
+    'a duplicate request' => [duplicateRequestAnswer()],
+]);
+
+it('returns any other 4xx after an earlier attempt that may have been processed as is', function (HttpResponse $refusal): void {
+    $inner = sequencedOutcomes([new HttpResponse(504, ''), $refusal]);
+
+    expect(retrying($inner, maxAttempts: 3)->send(retryRequest())->status)->toBe($refusal->status);
+})->with([
+    'a 400 for a missing field' => [new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"MISSING_FIELD"}')],
+    'a 422' => [new HttpResponse(422, '{}')],
+]);

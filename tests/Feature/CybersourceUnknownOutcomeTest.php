@@ -134,6 +134,7 @@ function unknownOutcomeAnswers(): array
 {
     return [
         'a 504' => [static fn (): HttpClient => (new FakeHttpClient)->queueBody('<html>Gateway Timeout</html>', 504)],
+        'a 500 with no CyberSource status' => [static fn (): HttpClient => (new FakeHttpClient)->queueBody('<html>Internal Server Error</html>', 500)],
         'a lost answer' => [static fn (): HttpClient => unknownOutcomeThrowingClient(unknownOutcomeReadTimeout())],
         'a processor timeout' => [static fn (): HttpClient => (new FakeHttpClient)->queueJson(['id' => '7000000000000000002', 'status' => 'DECLINED', 'errorInformation' => ['reason' => 'PROCESSOR_TIMEOUT']], 201)],
     ];
@@ -303,6 +304,65 @@ it('holds a money call answered 502 with no CyberSource status as pending', func
 
 it('reads a 502 that carries a CyberSource status from that status', function (): void {
     $http = (new FakeHttpClient)->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'INVALID_DATA'], 502);
+
+    expect(fn (): PaymentResult => (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'))))
+        ->toThrow(GatewayRequestException::class);
+});
+
+it('holds a money call answered 500 with no CyberSource status as pending', function (Closure $call, string $body): void {
+    $http = (new FakeHttpClient)->queueBody($body, 500);
+
+    $result = $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $http));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->outcomeUnknown)->toBeTrue();
+})->with(unknownOutcomeMoneyCalls())->with([
+    'an html page' => '<html>Internal Server Error</html>',
+    'an empty body' => '',
+]);
+
+it('holds a keyed charge as pending when the retries after a 500 fail too', function (array $later): void {
+    $inner = unknownOutcomeSequence([new HttpResponse(500, '<html>Internal Server Error</html>'), ...$later]);
+    $http = new RetryingHttpClient($inner, retryableExceptions: [ConnectionException::class], sleeper: static fn (int $microseconds): null => null);
+
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1'));
+
+    expect($inner->attempts)->toBe(3)
+        ->and($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->outcomeUnknown)->toBeTrue();
+})->with([
+    'two read timeouts' => [[unknownOutcomeReadTimeout(), unknownOutcomeReadTimeout()]],
+    'two 503s' => [[new HttpResponse(503, '<html>Service Unavailable</html>'), new HttpResponse(503, '<html>Service Unavailable</html>')]],
+]);
+
+it('holds a keyed charge as pending when a retry after a possibly processed attempt is answered as a duplicate', function (HttpResponse|Throwable $earlier, HttpResponse $duplicate): void {
+    $inner = unknownOutcomeSequence([$earlier, $duplicate]);
+    $http = new RetryingHttpClient($inner, retryableExceptions: [ConnectionException::class], sleeper: static fn (int $microseconds): null => null);
+
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1'));
+
+    expect($inner->attempts)->toBe(2)
+        ->and($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->outcomeUnknown)->toBeTrue();
+})->with([
+    'a 504 then a duplicate request' => [new HttpResponse(504, '<html>Gateway Timeout</html>'), new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"DUPLICATE_REQUEST"}')],
+    'a lost answer then a 409' => [unknownOutcomeReadTimeout(), new HttpResponse(409, '{}')],
+]);
+
+it('still fails a keyed charge whose retry after a 504 is refused for another reason', function (): void {
+    $inner = unknownOutcomeSequence([new HttpResponse(504, '<html>Gateway Timeout</html>'), new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"MISSING_FIELD"}')]);
+    $http = new RetryingHttpClient($inner, sleeper: static fn (int $microseconds): null => null);
+
+    expect(fn (): PaymentResult => (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1')))
+        ->toThrow(GatewayRequestException::class);
+});
+
+it('reads a 500 that carries a CyberSource status from that status', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'INVALID_DATA'], 500);
 
     expect(fn (): PaymentResult => (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
         ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'))))

@@ -108,9 +108,12 @@ enum CybersourceEndpoint: string
      * True for authorizations and charges (including stored-credential and wallet charges, all
      * on the payments endpoint), incremental authorizations, captures, refunds, credits, voids and
      * reversals (timeout ones included), push and pull funds transfers with their refunds and
-     * reversals, payouts, and subscription creation, which starts billing a card. Everything else
-     * either reads (a search, a lookup, a rate quote, a 3-D Secure step, a capture context) or
-     * manages a resource that holds no money (the vault, plans, webhooks, reports).
+     * reversals, payouts, subscription creation, which starts billing a card, and subscription
+     * reactivation, which can bill the cycles missed while the subscription was suspended (whether
+     * it does depends on the merchant's reactivation setting as well as the call, so the endpoint
+     * is counted whatever the call asks). Everything else either reads (a search, a lookup, a rate
+     * quote, a 3-D Secure step, a capture context) or manages a resource that holds no money (the
+     * vault, plans, webhooks, reports).
      */
     public function movesMoney(): bool
     {
@@ -118,15 +121,15 @@ enum CybersourceEndpoint: string
             self::Payments, self::Payment, self::Captures, self::Refunds, self::Voids, self::Reversals,
             self::Credits, self::CaptureRefunds, self::CaptureVoids, self::CreditVoids, self::RefundVoids,
             self::TimeoutVoids, self::TimeoutReversals, self::PushFundsTransfer, self::PullFundsTransfer,
-            self::PullFundsRefund, self::PullFundsReversal, self::Payouts, self::Subscriptions => true,
+            self::PullFundsRefund, self::PullFundsReversal, self::Payouts, self::Subscriptions,
+            self::SubscriptionActivate => true,
             self::CaptureContexts, self::Sessions, self::MicroformSessions, self::RefreshPaymentStatus,
             self::PayoutFxRates, self::PayoutTransactionQuery, self::CurrencyConversion,
             self::AuthenticationSetups, self::Authentications, self::AuthenticationResults,
             self::InstrumentIdentifiers, self::InstrumentIdentifier, self::InstrumentIdentifierPaymentInstruments,
             self::Customers, self::Customer, self::CustomerPaymentInstruments, self::CustomerPaymentInstrument,
             self::Plans, self::Plan, self::PlanCode, self::PlanActivate, self::PlanDeactivate,
-            self::Subscription, self::SubscriptionCancel, self::SubscriptionSuspend, self::SubscriptionActivate,
-            self::SubscriptionPayments, self::TransactionDetails, self::TransactionSearch,
+            self::Subscription, self::SubscriptionCancel, self::SubscriptionSuspend, self::SubscriptionPayments, self::TransactionDetails, self::TransactionSearch,
             self::Reports, self::Report, self::ReportDownloads, self::ReportDefinitions, self::ReportDefinition,
             self::ReportSubscriptions, self::ReportSubscription, self::AccountValidations, self::BinLookups,
             self::Webhooks, self::Webhook, self::WebhookStatus, self::WebhookTest, self::WebhookProducts,
