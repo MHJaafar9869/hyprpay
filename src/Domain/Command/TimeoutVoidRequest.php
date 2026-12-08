@@ -28,7 +28,7 @@ final readonly class TimeoutVoidRequest
     /**
      * @param  string  $merchantTransactionId  The id sent as `clientReferenceInformation.transactionId` on the original request
      * @param  string|null  $orderReference  Merchant order/reference number for reconciliation
-     * @param  string|null  $idempotencyKey  Optional idempotency key so a retried void is not applied twice
+     * @param  string|null  $idempotencyKey  Optional idempotency key so a retried void is not applied twice. Defaults to `timeout-void:` or `timeout-reversal:` followed by the merchant transaction id, never the key of the original call
      */
     public function __construct(
         public string $merchantTransactionId,

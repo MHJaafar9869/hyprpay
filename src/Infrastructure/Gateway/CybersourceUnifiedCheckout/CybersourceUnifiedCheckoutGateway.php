@@ -390,12 +390,12 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     /**
      * Refunds a captured payment and maps the response into a RefundResult.
      *
-     * The status is resolved from the response with a Refunded success fallback;
-     * success, refund id, reason code, and message are derived from that status
-     * and the response body ({@see toRefundResult()}).
+     * The status is resolved from the response with a Refunded success fallback for a status
+     * this driver does not recognize; success, refund id, reason code, and message are derived
+     * from that status and the response body ({@see toRefundResult()}).
      *
-     * A refund whose outcome CyberSource did not give comes back pending with
-     * `outcomeUnknown` set rather than failed (see {@see settleRefund()}).
+     * A refund whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed (see {@see settleRefund()}).
      */
     public function refund(RefundRequest $request): RefundResult
     {
@@ -409,10 +409,10 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
 
     /**
      * Voids an uncaptured payment, mapping the response with a Voided success
-     * fallback when CyberSource returns no recognized status.
+     * fallback when CyberSource returns a status it does not recognize.
      *
-     * A void whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
-     * set rather than failed (see {@see settle()}).
+     * A void whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed (see {@see settle()}).
      */
     public function void(VoidRequest $request): PaymentResult
     {
@@ -430,10 +430,10 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
 
     /**
      * Reverses an authorization to release the hold, mapping the response with a
-     * Reversed success fallback when CyberSource returns no recognized status.
+     * Reversed success fallback when CyberSource returns a status it does not recognize.
      *
-     * A reversal whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
-     * set rather than failed (see {@see settle()}).
+     * A reversal whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed (see {@see settle()}).
      */
     public function reverseAuthorization(ReversalRequest $request): PaymentResult
     {
@@ -460,6 +460,15 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      *
      * An increment whose outcome CyberSource did not give comes back pending with
      * `outcomeUnknown` set rather than failed (see {@see settle()}).
+     *
+     * The idempotency key is the request's own and has no default. Nothing in the request tells
+     * one increment from the next: two increments of the same amount on one authorization are
+     * both real. A key built from the request would give the second the first one's key, and
+     * the order reference is the key the authorization itself was sent under. CyberSource would
+     * answer either as a duplicate, which reads as an unknown outcome, so a refused increment
+     * would stay pending. Without a key the increment is sent once and never re-sent after it may
+     * have reached CyberSource; pass an `idempotencyKey` unique to the increment to have it
+     * retried.
      */
     public function incrementAuthorization(IncrementAuthorizationRequest $request): PaymentResult
     {
@@ -467,7 +476,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             CybersourceEndpoint::Payment->path($request->transactionId),
             IncrementAuthPayload::build($request),
             'increment authorization',
-            $request->idempotencyKey ?? $request->orderReference,
+            $request->idempotencyKey,
         ), 'increment authorization');
     }
 
@@ -480,8 +489,15 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * rather than refund-grade. Use it for goodwill payments, rebates, settlements, or a refund
      * whose original transaction is beyond the gateway's refund window.
      *
-     * A credit whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
-     * set rather than failed (see {@see settle()}).
+     * A credit whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed or refunded (see {@see settle()}).
+     * A status CyberSource did send but this driver does not recognize is read as Refunded.
+     *
+     * The idempotency key is the request's own, else `credit:` followed by the order reference
+     * ({@see followUpKey()}). A charge on the same order defaults to the bare order reference, and
+     * CyberSource would answer a credit under that key as a duplicate, which reads as an unknown
+     * outcome. Two credits on one order share the default key, so give each its own
+     * `idempotencyKey`. With neither a key nor an order reference the credit is sent once.
      */
     public function creditPayment(CreditRequest $request): PaymentResult
     {
@@ -490,7 +506,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
                 CybersourceEndpoint::Credits->path(),
                 CreditPayload::build($request),
                 'credit payment',
-                $request->idempotencyKey ?? $request->orderReference,
+                $request->idempotencyKey ?? $this->followUpKey('credit', $request->orderReference),
             ),
             'credit payment',
             PaymentStatus::Refunded,
@@ -503,8 +519,8 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * Needed when authorization and capture were requested separately: the refund then belongs to
      * the capture, and {@see refund()} — which addresses the payment id — cannot reach it.
      *
-     * A refund whose outcome CyberSource did not give comes back pending with
-     * `outcomeUnknown` set rather than failed (see {@see settleRefund()}).
+     * A refund whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed (see {@see settleRefund()}).
      *
      * @param  RefundRequest  $request  Refund inputs whose `transactionId` is the **capture** id.
      */
@@ -524,8 +540,8 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * {@see void()} addresses a payment; this addresses a capture requested independently of its
      * authorization, which that call cannot reach.
      *
-     * A void whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
-     * set rather than failed (see {@see settle()}).
+     * A void whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed (see {@see settle()}).
      *
      * @param  VoidRequest  $request  Void inputs whose `transactionId` is the **capture** id.
      */
@@ -547,8 +563,8 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * Cancels a standalone credit before it settles — the way to undo a credit sent in error,
      * since a credit has no payment to reverse against.
      *
-     * A void whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
-     * set rather than failed (see {@see settle()}).
+     * A void whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed (see {@see settle()}).
      *
      * @param  VoidRequest  $request  Void inputs whose `transactionId` is the **credit** id.
      */
@@ -569,8 +585,8 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     /**
      * Cancels a refund before it settles, so an over-refund caught in time costs nothing.
      *
-     * A void whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
-     * set rather than failed (see {@see settle()}).
+     * A void whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed (see {@see settle()}).
      *
      * @param  VoidRequest  $request  Void inputs whose `transactionId` is the **refund** id.
      */
@@ -601,8 +617,12 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * {@see findSuccessfulTransactionByReference()} tells you *whether* a lost request settled and
      * is eventually consistent; this *undoes* it, and acts immediately.
      *
-     * A timeout void whose own outcome CyberSource did not give comes back pending with
-     * `outcomeUnknown` set rather than failed (see {@see settle()}).
+     * A timeout void whose own outcome CyberSource did not give, an answer with no status
+     * included, comes back pending with `outcomeUnknown` set rather than failed (see
+     * {@see settle()}).
+     *
+     * The idempotency key is the request's own, else `timeout-void:` followed by the merchant
+     * transaction id ({@see followUpKey()}), so it never repeats the key of the call it undoes.
      */
     public function timeoutVoid(TimeoutVoidRequest $request): PaymentResult
     {
@@ -611,7 +631,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
                 CybersourceEndpoint::TimeoutVoids->path(),
                 TimeoutVoidPayload::build($request),
                 'timeout void',
-                $request->idempotencyKey ?? $request->merchantTransactionId,
+                $request->idempotencyKey ?? $this->followUpKey('timeout-void', $request->merchantTransactionId),
             ),
             'timeout void',
             PaymentStatus::Voided,
@@ -625,8 +645,12 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * precondition: the original request must have carried a merchant transaction id. Without this,
      * a timed-out authorization strands a hold on the cardholder's card until the issuer expires it.
      *
-     * A timeout reversal whose own outcome CyberSource did not give comes back pending with
-     * `outcomeUnknown` set rather than failed (see {@see settle()}).
+     * A timeout reversal whose own outcome CyberSource did not give, an answer with no status
+     * included, comes back pending with `outcomeUnknown` set rather than failed (see
+     * {@see settle()}).
+     *
+     * The idempotency key is the request's own, else `timeout-reversal:` followed by the merchant
+     * transaction id ({@see followUpKey()}), so it never repeats the key of the call it undoes.
      */
     public function timeoutReversal(TimeoutVoidRequest $request): PaymentResult
     {
@@ -635,7 +659,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
                 CybersourceEndpoint::TimeoutReversals->path(),
                 TimeoutVoidPayload::build($request),
                 'timeout reversal',
-                $request->idempotencyKey ?? $request->merchantTransactionId,
+                $request->idempotencyKey ?? $this->followUpKey('timeout-reversal', $request->merchantTransactionId),
             ),
             'timeout reversal',
             PaymentStatus::Reversed,
@@ -1365,7 +1389,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      *
      * @param  string  $transferId  Identifier of the pull to refund.
      * @param  string|null  $orderReference  Merchant reference for reconciliation.
-     * @param  string|null  $idempotencyKey  So a retried refund does not return the money twice.
+     * @param  string|null  $idempotencyKey  So a retried refund does not return the money twice. Defaults to `refund-pull-funds:` followed by the order reference ({@see followUpKey()}), so it never repeats the key of the pull it refunds.
      */
     public function refundPullFunds(string $transferId, ?string $orderReference = null, ?string $idempotencyKey = null): FundsTransferResult
     {
@@ -1373,7 +1397,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             CybersourceEndpoint::PullFundsRefund->path($transferId),
             ['clientReferenceInformation' => ClientReference::block($orderReference, null, $transferId)],
             'refund pull funds',
-            $idempotencyKey ?? $orderReference,
+            $idempotencyKey ?? $this->followUpKey('refund-pull-funds', $orderReference),
         ), 'refund pull funds');
     }
 
@@ -1389,7 +1413,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      *
      * @param  string  $transferId  Identifier of the pull to reverse.
      * @param  string|null  $orderReference  Merchant reference for reconciliation.
-     * @param  string|null  $idempotencyKey  So a retried reversal is not applied twice.
+     * @param  string|null  $idempotencyKey  So a retried reversal is not applied twice. Defaults to `reverse-pull-funds:` followed by the order reference ({@see followUpKey()}), so it never repeats the key of the pull it reverses.
      */
     public function reversePullFunds(string $transferId, ?string $orderReference = null, ?string $idempotencyKey = null): FundsTransferResult
     {
@@ -1397,8 +1421,29 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             CybersourceEndpoint::PullFundsReversal->path($transferId),
             ['clientReferenceInformation' => ClientReference::block($orderReference, null, $transferId)],
             'reverse pull funds',
-            $idempotencyKey ?? $orderReference,
+            $idempotencyKey ?? $this->followUpKey('reverse-pull-funds', $orderReference),
         ), 'reverse pull funds');
+    }
+
+    /**
+     * The default idempotency key of a call that follows another call on the same reference.
+     *
+     * A timeout void or reversal names the merchant transaction id its original call was sent
+     * with, a pull's refund or reversal names the order reference the pull may have been sent
+     * under, and a credit names the order reference a charge on the same order defaults to. Any of
+     * these references may be the key the earlier call already used. CyberSource answers a
+     * second request under a key it has seen as a duplicate, which reads as an unknown outcome
+     * ({@see UnknownOutcome}), so reusing that key would leave the follow-up call pending whatever
+     * became of it. The operation name in front keeps each call's default key its own while
+     * staying the same for every retry of that call. With no reference there is no key, and the
+     * call is sent once.
+     *
+     * @param  string  $operation  Short name of the follow-up call, e.g. `timeout-void`.
+     * @param  string|null  $reference  The reference the call is sent on.
+     */
+    private function followUpKey(string $operation, ?string $reference): ?string
+    {
+        return filled($reference) ? "{$operation}:{$reference}" : null;
     }
 
     /**
@@ -2080,14 +2125,15 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     /**
      * Sends a call that moves money and maps its answer, holding one with no known outcome as pending.
      *
-     * When the answer is lost after the request may have left, or CyberSource says it does not
-     * know the outcome ({@see UnknownOutcome}), the call is not reported as declined or failed:
-     * the money may have moved. It comes back as {@see unknownOutcomeResult()} instead. A refusal,
+     * When the answer is lost after the request may have left, CyberSource says it does not know
+     * the outcome ({@see UnknownOutcome}), or it answers 2xx with no status at all
+     * ({@see settleWith()}), the call is not reported as declined, failed or done: the money may
+     * or may not have moved. It comes back as {@see unknownOutcomeResult()} instead. A refusal,
      * a connection that never opened, and any other failure propagate unchanged.
      *
      * @param  Closure(): array<string, mixed>  $call  Sends the request and returns the decoded CyberSource answer.
      * @param  string  $context  Operation label used in the message of an unknown outcome.
-     * @param  PaymentStatus|null  $successStatus  Status to assume on success when CyberSource returns none recognized.
+     * @param  PaymentStatus|null  $successStatus  Status to assume when CyberSource sends a status this driver does not recognize, Failed when null. Never used for an answer with no status.
      */
     private function settle(Closure $call, string $context, ?PaymentStatus $successStatus = null): PaymentResult
     {
@@ -2166,8 +2212,12 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      *
      * The answer goes to `$unknown` when CyberSource gave no outcome: the call threw a failure
      * {@see UnknownOutcome::inFailure()} reads as unknown (with the error body, or an empty array
-     * when no answer arrived), or it answered with a body {@see UnknownOutcome::inResponse()}
-     * reads as unknown. Any other answer goes to `$map`, and any other failure propagates.
+     * when no answer arrived), it answered with a body {@see UnknownOutcome::inResponse()} reads as
+     * unknown, or it answered 2xx with no status at all (an empty body, or one without `status`).
+     * That last answer does not say whether the money moved. Mapped, it would read as a failed
+     * charge, capture or transfer, which invites sending it again, or as a refund, credit, void or
+     * reversal done on the strength of a fallback status. Any other answer goes to `$map`, one
+     * whose status this driver does not recognize included, and any other failure propagates.
      *
      * @template TResult
      *
@@ -2186,7 +2236,9 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
                 : throw $throwable;
         }
 
-        return UnknownOutcome::inResponse($response) ? $unknown($response) : $map($response);
+        return UnknownOutcome::inResponse($response) || blank($this->statusString($response))
+            ? $unknown($response)
+            : $map($response);
     }
 
     /**
@@ -2241,10 +2293,13 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * Maps a CyberSource capture JSON response into a PaymentResult DTO.
      *
      * CyberSource answers a capture it accepted with `PENDING`: the capture was submitted for
-     * settlement, and the settlement batch that follows is not something the merchant waits on.
-     * That answer reads as {@see PaymentStatus::Captured} with `success` true, so the capture
-     * alone marks an order paid. Any other answer is mapped by {@see toPaymentResult()}. A capture
-     * with no known outcome never reaches this mapper: {@see settleWith()} holds it as pending.
+     * settlement, which normally completes it without the merchant waiting on it. A merchant set
+     * up for online capture gets `TRANSMITTED` instead: the capture was sent to the processor at
+     * once. Either answer reads as {@see PaymentStatus::Captured} with `success` true, so the capture alone marks an
+     * order paid. If settlement later rejects the capture, that shows up in transaction search or
+     * a webhook, not in this result. Any other answer is mapped by {@see toPaymentResult()}. A
+     * capture with no known outcome never reaches this mapper: {@see settleWith()} holds it as
+     * pending.
      *
      * @param  array<string, mixed>  $response  Decoded CyberSource capture response body.
      */
@@ -2252,7 +2307,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     {
         $result = $this->toPaymentResult($response);
 
-        return $this->statusString($response) === CybersourceTransactionStatus::Pending->value
+        return in_array($this->statusString($response), [CybersourceTransactionStatus::Pending->value, CybersourceTransactionStatus::Transmitted->value], true)
             ? new PaymentResult(
                 success: true,
                 status: PaymentStatus::Captured,
@@ -2267,8 +2322,10 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     /**
      * Maps a CyberSource refund JSON response into a RefundResult DTO.
      *
-     * The status is resolved with a Refunded success fallback; success, refund id, reason code,
-     * and message are derived from that status and the response body.
+     * The status is resolved with a Refunded success fallback for a status this driver does not
+     * recognize; success, refund id, reason code, and message are derived from that status and the
+     * response body. An answer with no status never reaches this mapper: {@see settleWith()} holds
+     * it as an unknown outcome.
      *
      * @param  array<string, mixed>  $response  Decoded CyberSource refund response body.
      */

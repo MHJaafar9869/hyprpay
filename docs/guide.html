@@ -647,7 +647,12 @@
          <code>reason</code> code to localise your own copy, and keep the bank&#39;s own response for
          your logs and for support to quote back.</p>
       <div class="code">
-<pre><code><span class="k">if</span> (! <span class="v">$result</span>-&gt;success) {
+<pre><code><span class="k">if</span> (<span class="v">$result</span>-&gt;outcomeUnknown) {
+    <span class="c">// Not a decline: the charge may have gone through. Hold the order as pending and</span>
+    <span class="c">// reconcile it before you show an error or let the shopper pay again.</span>
+}
+
+<span class="k">if</span> (! <span class="v">$result</span>-&gt;success &amp;&amp; ! <span class="v">$result</span>-&gt;outcomeUnknown) {
     <span class="v">$decline</span> = <span class="t">DeclineClassifier</span>::<span class="fn">fromResult</span>(<span class="v">$result</span>);
 
     <span class="c">// What to show and what to do</span>
@@ -2229,7 +2234,7 @@
  * default                       string  Gateway used when make() is called without one.  (GATEWAY_DEFAULT)
  *
  * http.timeout                  int     Per-request timeout, seconds.                     (GATEWAY_HTTP_TIMEOUT = 30)
- * http.retries                  int     Retries for transient failures (408/429/5xx).     (GATEWAY_HTTP_RETRIES = 2)
+ * http.retries                  int     Retries on HTTP 408, 429, 500, 502, 503, 504.     (GATEWAY_HTTP_RETRIES = 2)
  * http.retry_base_delay_ms      int     Base backoff in ms, doubled per retry.            (GATEWAY_HTTP_RETRY_BASE_MS = 200)
  * http.logging                  bool    Log HTTP request/response metadata — no bodies.   (GATEWAY_HTTP_LOGGING = false)
  * http.rate_limit               bool    Token-bucket throttle for outbound requests.      (GATEWAY_HTTP_RATE_LIMIT = false)

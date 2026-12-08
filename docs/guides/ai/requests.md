@@ -419,7 +419,7 @@ The poll/report operations take no DTO — `getAccountUpdaterBatchStatus(string 
 | `$additionalAmount` | `Money` | — | Amount to **add** — not the new total |
 | `$reason` | `?string` | `null` | Why the amount increased, for the processor's records |
 | `$orderReference` | `?string` | `null` | Merchant order/reference number |
-| `$idempotencyKey` | `?string` | `null` | So a retried increment is not applied twice |
+| `$idempotencyKey` | `?string` | `null` | So a retried increment is not applied twice. One per increment; no default, so without it the increment is sent once |
 
 ### CreditRequest
 `Hyprpay\Payments\Domain\Command\CreditRequest` — pushes money to a card with **no original transaction behind it** (`POST /pts/v2/credits`). Distinct from `RefundRequest`, which returns part of a specific captured payment and is bounded by it. A credit is bounded by nothing — no amount cap, no sale to tie it to — which is why processors watch them and why it belongs behind payout-grade authorisation.
@@ -433,7 +433,7 @@ The poll/report operations take no DTO — `getAccountUpdaterBatchStatus(string 
 | `$orderReference` | `?string` | `null` | Merchant order/reference number |
 | `$billTo` | `?BillingAddress` | `null` | Billing address, when the processor requires one |
 | `$merchantTransactionId` | `?string` | `null` | So a credit whose reply is lost can still be reversed |
-| `$idempotencyKey` | `?string` | `null` | So a retried credit does not pay out twice |
+| `$idempotencyKey` | `?string` | `null` | So a retried credit does not pay out twice. Defaults to `credit:` followed by the order reference; two credits on one order need a key each |
 
 ### TimeoutVoidRequest
 `Hyprpay\Payments\Domain\Command\TimeoutVoidRequest` — cancels a payment, capture, refund, or credit **whose reply never arrived** (`POST /pts/v2/voids`, or `/pts/v2/reversals` for an authorization). Takes no resource id, because the response that would have carried one never came; it matches on the merchant transaction id from the original request instead.
@@ -442,7 +442,7 @@ The poll/report operations take no DTO — `getAccountUpdaterBatchStatus(string 
 |---|---|---|---|
 | `$merchantTransactionId` | `string` | — | The id sent as `clientReferenceInformation.transactionId` on the original request |
 | `$orderReference` | `?string` | `null` | Merchant order/reference number |
-| `$idempotencyKey` | `?string` | `null` | So a retried void is not applied twice |
+| `$idempotencyKey` | `?string` | `null` | So a retried void is not applied twice. Defaults to `timeout-void:` or `timeout-reversal:` followed by the merchant transaction id |
 
 **It only works if that id was sent in the first place.** `ChargeRequest`, `CaptureRequest`, `RefundRequest`, and `CreditRequest` all gained a `$merchantTransactionId` for this; it cannot be supplied retrospectively.
 

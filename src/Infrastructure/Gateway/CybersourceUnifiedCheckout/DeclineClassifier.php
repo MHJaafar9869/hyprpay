@@ -22,7 +22,9 @@ use Hyprpay\Payments\Infrastructure\Support\Value;
  *
  * A reason or advice code in the permanent set means the stored credential can never approve, so the
  * caller should stop retrying rather than burn its retry budget. Anything unrecognised is treated as
- * transient (retryable) so a merely-unclassified decline never prematurely gives up.
+ * transient (retryable) so a merely-unclassified decline never prematurely gives up. A charge whose
+ * outcome the gateway did not give is the exception: {@see fromResult()} reads it as
+ * {@see DeclineOutcome::UNKNOWN_OUTCOME}, which is not retryable until the charge is reconciled.
  *
  * This reads the raw gateway response the SDK already surfaces on {@see PaymentResult::$raw} or
  * {@see SubscriptionResult::$raw}; it does not throw and has no side effects.
@@ -63,11 +65,38 @@ final class DeclineClassifier
      * vaulted token) is told apart from a transient one before the subscription is retried or the customer
      * is asked for a new card.
      *
+     * A charge whose outcome the gateway did not give ({@see PaymentResult::$outcomeUnknown}) is not
+     * read from its body, which may be a timeout or a duplicate answer that looks like a transient
+     * decline. It gets the {@see DeclineOutcome::UNKNOWN_OUTCOME} reason instead: not permanent, not
+     * retryable, and a payer message that asks the payer not to pay again. The money may have moved,
+     * so the charge must be reconciled before it is retried.
+     *
      * @param  PaymentResult|SubscriptionResult  $result  The declined outcome to triage.
      */
     public static function fromResult(PaymentResult|SubscriptionResult $result): DeclineOutcome
     {
-        return self::classify($result->raw);
+        return $result instanceof PaymentResult && $result->outcomeUnknown
+            ? self::unknownOutcome($result)
+            : self::classify($result->raw);
+    }
+
+    /**
+     * The outcome of a charge whose outcome the gateway did not give.
+     *
+     * Keeps the transaction id and raw status the result carries, so the charge can still be
+     * reconciled by them.
+     *
+     * @param  PaymentResult  $result  A result with `outcomeUnknown` set.
+     */
+    private static function unknownOutcome(PaymentResult $result): DeclineOutcome
+    {
+        return new DeclineOutcome(
+            reason: DeclineOutcome::UNKNOWN_OUTCOME,
+            isPermanent: false,
+            isPartialAuthorization: false,
+            transactionId: $result->transactionId,
+            status: strtoupper(Value::string(data_get($result->raw, 'status'))),
+        );
     }
 
     /**

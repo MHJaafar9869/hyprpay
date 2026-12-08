@@ -111,7 +111,7 @@ All `env()` reads. Every key below.
 | Key | Env var | Default | Meaning |
 |---|---|---|---|
 | `http.timeout` | `GATEWAY_HTTP_TIMEOUT` | `30` | Per-request timeout (seconds). |
-| `http.retries` | `GATEWAY_HTTP_RETRIES` | `2` | Retry count for transient failures (408/429/5xx, connection timeouts). Attempts = retries + 1. `0` disables. |
+| `http.retries` | `GATEWAY_HTTP_RETRIES` | `2` | Retry count for transient failures (HTTP 408, 429, 500, 502, 503 and 504, and connection timeouts). Attempts = retries + 1. `0` disables. |
 | `http.retry_base_delay_ms` | `GATEWAY_HTTP_RETRY_BASE_MS` | `200` | Base delay (ms) for exponential backoff. |
 | `http.logging` | `GATEWAY_HTTP_LOGGING` | `false` | Log request/response metadata (never headers/bodies) via PSR-3. |
 | `http.rate_limit` | `GATEWAY_HTTP_RATE_LIMIT` | `false` | Enable the per-process token-bucket rate limiter. |

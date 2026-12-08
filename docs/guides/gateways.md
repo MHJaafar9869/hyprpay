@@ -499,10 +499,13 @@ transaction-search lookup. A wallet result (Apple Pay / Google Pay) yields no re
 credential, flagged via `OrchestratedPaymentResult::$isWallet`.
 
 When you authorize first (`charge` with `capture: false`) and call `capture` later, CyberSource
-answers a capture it accepted with `PENDING`: the capture was submitted for settlement, and the
-settlement batch completes it without you. `capture` reports that answer as `Captured` with
-`success` `true`, so the capture alone marks the order paid. A capture whose outcome CyberSource
-did not give is still `Pending` with `outcomeUnknown` `true` (see **Undoing a request whose reply
+answers a capture it accepted with `PENDING`: the capture was submitted for settlement, and
+settlement normally completes it without you. A merchant set up for online capture gets
+`TRANSMITTED` instead, meaning the capture went to the processor at once. `capture` reports
+either answer as `Captured` with
+`success` `true`, so the capture alone marks the order paid. If settlement later rejects the
+capture, that shows up in a transaction search or a webhook, not in this result. A capture whose
+outcome CyberSource did not give is still `Pending` with `outcomeUnknown` `true` (see **Undoing a request whose reply
 never arrived** below).
 
 For a lighter-weight, build-your-own card form there is also **Flex Microform**:
@@ -754,6 +757,7 @@ and authorizing again would withhold the funds twice.
 $cybersource->incrementAuthorization(new IncrementAuthorizationRequest(
     transactionId: $paymentId,
     additionalAmount: Money::minor(5000, 'USD'),   // adds $50 to the existing hold
+    idempotencyKey: 'increment:stay-42:3',         // one per increment; without it, sent once
 ));
 ```
 
@@ -813,11 +817,18 @@ transaction id, reconciliation id and reason CyberSource did send. A call gets n
   not be read before the timeout. A `500` or `502` that does carry a CyberSource status is read
   from that status;
 - CyberSource answered `SERVER_ERROR`, `SERVER_TIMEOUT`, `SERVICE_TIMEOUT` or `PROCESSOR_TIMEOUT`;
+- any of these calls was answered `2xx` with no status at all (an empty body, or one without
+  `status`). That answer does not say whether the money moved. A status the driver does not
+  recognize is still read as before: `Voided` or `Reversed` for a void or reversal, `Refunded` for
+  a `refund`, `refundCapture` or `creditPayment`, and `Failed` for the others;
 - CyberSource answered that the request duplicates one it has already seen (`409`, or `400` with
   the reason `DUPLICATE_REQUEST`), on any attempt. An earlier request under the same idempotency
   key arrived, and that answer does not say what became of it. The earlier request may be an
   automatic retry's first attempt (even one answered `503`), or your own earlier call whose answer
-  was lost and that you sent again under the same key. Any other `4xx` is still a refusal;
+  was lost and that you sent again under the same key. On a first call it can also mean that you
+  reused a key: the same `idempotencyKey` (or the same `orderReference` a key defaults to) on two
+  different calls, such as a charge and a subscription created for one order. Give each call its
+  own key. Any other `4xx` is still a refusal;
 - an automatic retry (below) failed after an earlier attempt may have reached CyberSource. A charge
   whose first attempt timed out and whose retries were refused, a charge answered `500` and then
   timed out or answered `503`, or a capture answered `504` and then `503`, is still reported as
@@ -837,21 +848,45 @@ if ($result->outcomeUnknown) {
 }
 ```
 
+A void or reversal left pending is settled the same way: look the transaction up before you send
+the call again. Read the original with `getTransaction($transactionId)`, or search by its reference
+with `listTransactionsByReference($reference)`, and check whether it is already voided or reversed.
+Sending the call again under the same `idempotencyKey` is safe, because CyberSource deduplicates it
+by that key. If the first call did arrive, though, the answer is a duplicate, which reads as unknown
+again, so the lookup is what tells you the outcome.
+
 The automatic retries (`gateway.http.retries`) re-send a call that moves money only when it
 carries an idempotency key, which CyberSource deduplicates it by. The key is the request's
 `idempotencyKey` when set, and otherwise falls back as follows:
 
 | Call | Key sent |
 |---|---|
-| `charge`, `chargeStoredCredential`, `chargeWallet`, `creditPayment`, `incrementAuthorization`, `createSubscription` | `idempotencyKey`, else `orderReference` |
+| `charge`, `chargeStoredCredential`, `chargeWallet`, `createSubscription` | `idempotencyKey`, else `orderReference` |
+| `creditPayment` | `idempotencyKey`, else `credit:` followed by `orderReference` |
 | `pushFunds`, `pullFunds` | `idempotencyKey`, else `merchantTransactionId`, else `orderReference` |
-| `refundPullFunds`, `reversePullFunds` | `idempotencyKey`, else `orderReference` |
-| `timeoutVoid`, `timeoutReversal` | `idempotencyKey`, else `merchantTransactionId` |
-| `capture`, `refund`, `refundCapture`, `void`, `reverseAuthorization`, `voidCapture`, `voidCredit`, `voidRefund` | `idempotencyKey` only |
+| `refundPullFunds`, `reversePullFunds` | `idempotencyKey`, else `refund-pull-funds:` or `reverse-pull-funds:` followed by `orderReference` |
+| `timeoutVoid`, `timeoutReversal` | `idempotencyKey`, else `timeout-void:` or `timeout-reversal:` followed by `merchantTransactionId` |
+| `capture`, `refund`, `refundCapture`, `void`, `reverseAuthorization`, `voidCapture`, `voidCredit`, `voidRefund`, `incrementAuthorization` | `idempotencyKey` only |
 | `activateSubscription` | none: it can bill the cycles missed while the subscription was suspended |
 
+`createSubscription` and `updateSubscription` fall back to the same `orderReference` key as a charge
+on that order, so when both happen on one order, pass an explicit `idempotencyKey` to the
+subscription call.
+
+A call that follows another on the same reference gets a default key of its own: a timeout void
+for `mtid-charge-1` is sent as `timeout-void:mtid-charge-1`, never as the `mtid-charge-1` the charge
+or transfer it undoes may have used, and a credit for order `ORDER-1` is sent as `credit:ORDER-1`,
+never as the `ORDER-1` a charge on that order defaults to. CyberSource answers a request under a key
+it has already seen as a duplicate, and the driver reads that as an unknown outcome, so a reused key
+would leave the second call pending whatever became of it. Two credits on one order share the
+default key, so give each its own `idempotencyKey`. `incrementAuthorization` has no default key: two
+increments of the same amount on one authorization are both real, and nothing in the request tells
+them apart. Pass an `idempotencyKey` unique to each increment (for example `increment:stay-42:3`)
+to have it retried.
+
 A call that ends up with no key (for example a `capture` or `refund` without `idempotencyKey`, a
-`charge` with neither `idempotencyKey` nor `orderReference`, or any `activateSubscription`) is sent
+`charge` with neither `idempotencyKey` nor `orderReference`, an `incrementAuthorization` without
+`idempotencyKey`, or any `activateSubscription`) is sent
 once. It is never re-sent after any response or after a failure that may have reached CyberSource,
 and is retried only when the connection provably never opened. Every other call, including the
 `POST`s that only read (a transaction search, a capture context or Microform session, a BIN lookup,

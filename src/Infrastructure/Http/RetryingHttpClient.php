@@ -14,8 +14,8 @@ use Throwable;
  * HttpClient decorator that retries transient failures with exponential backoff.
  *
  * Wraps any {@see HttpClient} and re-sends the request when the inner client returns
- * a retryable status (by default 408, 429, and 5xx) or throws one of the configured
- * retryable exceptions (e.g. a connection timeout). The SDK builds requests
+ * a retryable status (by default 408, 429, 500, 502, 503 and 504) or throws one of the
+ * configured retryable exceptions (e.g. a connection timeout). The SDK builds requests
  * deterministically, so a write that carries an idempotency key is deduplicated by the
  * gateway when it is replayed.
  *
@@ -151,17 +151,19 @@ final readonly class RetryingHttpClient implements HttpClient
     /**
      * Whether the response says the request duplicates one the server has already seen.
      *
-     * Read by {@see DuplicateAnswer}: a 409, or CyberSource's 400 whose top-level `reason` is
-     * `DUPLICATE_REQUEST`. A first attempt answered so is returned as is by {@see giveUp()}, which
-     * falls back to the last outcome when no earlier attempt may have been processed. This
-     * transport knows of no earlier attempt then, but the answer still says one arrived, so a
-     * driver may read it as an unknown outcome on its own (the CyberSource driver does).
+     * Read by {@see DuplicateAnswer::isResponse()}: a 409, or CyberSource's 400 whose top-level
+     * `reason` is `DUPLICATE_REQUEST`. Only a 400's body is decoded, so the answers this transport
+     * returns as is, a 2xx included, are not decoded an extra time here. A first attempt answered
+     * so is returned as is by {@see giveUp()}, which falls back to the last outcome when no earlier
+     * attempt may have been processed. This transport knows of no earlier attempt then, but the
+     * answer still says one arrived, so a driver may read it as an unknown outcome on its own (the
+     * CyberSource driver does).
      *
      * @param  HttpResponse  $response  The response to a non-retryable attempt.
      */
     private function isDuplicateAnswer(HttpResponse $response): bool
     {
-        return DuplicateAnswer::is($response->status, $response->json());
+        return DuplicateAnswer::isResponse($response);
     }
 
     /**
