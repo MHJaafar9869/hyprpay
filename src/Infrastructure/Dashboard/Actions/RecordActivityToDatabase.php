@@ -43,7 +43,10 @@ use Throwable;
  *   of 100 incremented and captured for 150 reads Captured 150. A capture of an authorization the
  *   ledger has no row for (one authorized on a hosted page, say) opens that row.
  * - A void or reversal that succeeded sets the row of the transaction it releases to Voided or
- *   Reversed and leaves its amount. It opens no row.
+ *   Reversed and leaves its amount, but only when it released all of it: a row still Authorized,
+ *   released for at least its amount (or with no amount given), or a sale captured in one step and
+ *   then voided. A release of part of a hold, or of what was left after a partial capture, leaves
+ *   the row as it was, since money is still held or was taken. It opens no row.
  * - A refund never changes the ledger; it is in `payment_attempts`. Nor does a webhook, which only
  *   reports a payment the charge or capture records, nor a record that is pending or whose outcome
  *   the gateway did not give.
@@ -124,7 +127,7 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
             ->where('invoice_number', $record->orderReference)
             ->first();
 
-        return $existing === null ? null : (array) $existing;
+        return blank($existing) ? null : (array) $existing;
     }
 
     /**
@@ -275,7 +278,7 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
     {
         $payment = $this->findPayment($db, $record, $record->transactionId);
 
-        if ($payment === null) {
+        if (blank($payment)) {
             $db->table($this->table('payments'))->insert($this->paymentRow($record, $record->transactionId, $record->status, $invoiceId, $now));
 
             return;
@@ -312,7 +315,7 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
 
         $payment = $this->findPayment($db, $record, $record->reference);
 
-        if ($payment === null) {
+        if (blank($payment)) {
             $db->table($this->table('payments'))->insert($this->paymentRow($record, $record->reference, PaymentStatus::Captured, $invoiceId, $now));
 
             return;
@@ -332,7 +335,8 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
      * Set the ledger row of the transaction a void or reversal released (the record's `reference`) to Voided or Reversed.
      *
      * The amount stays: it is what the authorization or sale held or took. A release of a
-     * transaction the ledger has no row for opens none.
+     * transaction the ledger has no row for opens none. A release that did not free all of the row
+     * leaves it alone ({@see releasesWholeRow()}).
      *
      * @param  int|null  $invoiceId  The record's invoice.
      */
@@ -340,11 +344,44 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
     {
         $payment = $this->findPayment($db, $record, $record->reference);
 
-        if ($payment === null) {
+        if (blank($payment) || ! $this->releasesWholeRow($db, $record, $payment)) {
             return;
         }
 
         $this->updatePayment($db, $payment, $invoiceId, ['status' => $record->status?->value]);
+    }
+
+    /**
+     * Whether a void or reversal released everything its ledger row stands for.
+     *
+     * A row still Authorized is released whole when the record gives no amount or one at least as
+     * large as the row's; a smaller one freed only part of the hold, so the rest is still held. A
+     * Captured row is released whole only by a void of a sale captured in one step, which no
+     * separate capture references; when captures reference it, the void or reversal released what
+     * was left of the hold after a partial capture, and the captured money was still taken. A
+     * reversal never releases a Captured row.
+     *
+     * @param  array<mixed>  $payment  The ledger row.
+     */
+    private function releasesWholeRow(ConnectionInterface $db, PaymentActivityRecord $record, array $payment): bool
+    {
+        return match ($payment['status'] ?? null) {
+            PaymentStatus::Authorized->value => blank($record->amountMinor) || $record->amountMinor >= Value::int($payment['amount_minor'] ?? 0),
+            PaymentStatus::Captured->value => $record->operation === 'PaymentVoided' && ! $this->hasRecordedCapture($db, $record, Value::string($payment['transaction_reference'] ?? '')),
+            default => false,
+        };
+    }
+
+    /**
+     * Whether the store holds a capture of the given authorization or sale.
+     */
+    private function hasRecordedCapture(ConnectionInterface $db, PaymentActivityRecord $record, string $transactionReference): bool
+    {
+        return $db->table($this->table('payment_attempts'))
+            ->where('gateway', $record->gateway->value)
+            ->where('operation', 'PaymentCaptured')
+            ->where('reference', $transactionReference)
+            ->exists();
     }
 
     /**
@@ -393,7 +430,7 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
             ->orderBy('id')
             ->first();
 
-        return $payment === null ? null : (array) $payment;
+        return blank($payment) ? null : (array) $payment;
     }
 
     /**
