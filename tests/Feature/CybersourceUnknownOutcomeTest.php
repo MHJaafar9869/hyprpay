@@ -549,6 +549,19 @@ it('keeps a void or reversal CyberSource answered as it was', function (Closure 
     'a declined void' => [unknownOutcomeVoidCalls()['void'][0], 'DECLINED', PaymentStatus::Declined],
 ]);
 
+it('holds a void or reversal answered 2xx with no status as pending with an unknown outcome', function (Closure $call, Closure $answer): void {
+    $result = $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $answer()));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->outcomeUnknown)->toBeTrue()
+        ->and($result->success)->toBeFalse()
+        ->and($result->message)->toContain('may still have been processed');
+})->with(unknownOutcomeVoidCalls())->with([
+    'an empty JSON object' => [static fn (): HttpClient => (new FakeHttpClient)->queueJson([], 201)],
+    'an id and no status' => [static fn (): HttpClient => (new FakeHttpClient)->queueJson(['id' => 'tx_9'], 201)],
+    'an empty body' => [static fn (): HttpClient => (new FakeHttpClient)->queueBody('', 200)],
+]);
+
 it('keeps the ids CyberSource sent on a funds transfer with no outcome', function (): void {
     $http = (new FakeHttpClient)->queueJson([
         'id' => 'oct_9',

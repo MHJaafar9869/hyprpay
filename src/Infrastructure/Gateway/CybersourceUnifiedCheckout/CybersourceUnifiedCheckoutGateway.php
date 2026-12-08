@@ -409,14 +409,14 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
 
     /**
      * Voids an uncaptured payment, mapping the response with a Voided success
-     * fallback when CyberSource returns no recognized status.
+     * fallback when CyberSource returns a status it does not recognize.
      *
-     * A void whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
-     * set rather than failed (see {@see settle()}).
+     * A void whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed (see {@see settleVoidOrReversal()}).
      */
     public function void(VoidRequest $request): PaymentResult
     {
-        return $this->settle(
+        return $this->settleVoidOrReversal(
             fn (): array => $this->client->post(
                 CybersourceEndpoint::Voids->path($request->transactionId),
                 VoidPayload::build($request),
@@ -430,14 +430,14 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
 
     /**
      * Reverses an authorization to release the hold, mapping the response with a
-     * Reversed success fallback when CyberSource returns no recognized status.
+     * Reversed success fallback when CyberSource returns a status it does not recognize.
      *
-     * A reversal whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
-     * set rather than failed (see {@see settle()}).
+     * A reversal whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed (see {@see settleVoidOrReversal()}).
      */
     public function reverseAuthorization(ReversalRequest $request): PaymentResult
     {
-        return $this->settle(
+        return $this->settleVoidOrReversal(
             fn (): array => $this->client->post(
                 CybersourceEndpoint::Reversals->path($request->transactionId),
                 ReversalPayload::build($request),
@@ -533,14 +533,14 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * {@see void()} addresses a payment; this addresses a capture requested independently of its
      * authorization, which that call cannot reach.
      *
-     * A void whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
-     * set rather than failed (see {@see settle()}).
+     * A void whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed (see {@see settleVoidOrReversal()}).
      *
      * @param  VoidRequest  $request  Void inputs whose `transactionId` is the **capture** id.
      */
     public function voidCapture(VoidRequest $request): PaymentResult
     {
-        return $this->settle(
+        return $this->settleVoidOrReversal(
             fn (): array => $this->client->post(
                 CybersourceEndpoint::CaptureVoids->path($request->transactionId),
                 VoidPayload::build($request),
@@ -556,14 +556,14 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * Cancels a standalone credit before it settles — the way to undo a credit sent in error,
      * since a credit has no payment to reverse against.
      *
-     * A void whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
-     * set rather than failed (see {@see settle()}).
+     * A void whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed (see {@see settleVoidOrReversal()}).
      *
      * @param  VoidRequest  $request  Void inputs whose `transactionId` is the **credit** id.
      */
     public function voidCredit(VoidRequest $request): PaymentResult
     {
-        return $this->settle(
+        return $this->settleVoidOrReversal(
             fn (): array => $this->client->post(
                 CybersourceEndpoint::CreditVoids->path($request->transactionId),
                 VoidPayload::build($request),
@@ -578,14 +578,14 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     /**
      * Cancels a refund before it settles, so an over-refund caught in time costs nothing.
      *
-     * A void whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
-     * set rather than failed (see {@see settle()}).
+     * A void whose outcome CyberSource did not give, an answer with no status included, comes
+     * back pending with `outcomeUnknown` set rather than failed (see {@see settleVoidOrReversal()}).
      *
      * @param  VoidRequest  $request  Void inputs whose `transactionId` is the **refund** id.
      */
     public function voidRefund(VoidRequest $request): PaymentResult
     {
-        return $this->settle(
+        return $this->settleVoidOrReversal(
             fn (): array => $this->client->post(
                 CybersourceEndpoint::RefundVoids->path($request->transactionId),
                 VoidPayload::build($request),
@@ -610,15 +610,16 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * {@see findSuccessfulTransactionByReference()} tells you *whether* a lost request settled and
      * is eventually consistent; this *undoes* it, and acts immediately.
      *
-     * A timeout void whose own outcome CyberSource did not give comes back pending with
-     * `outcomeUnknown` set rather than failed (see {@see settle()}).
+     * A timeout void whose own outcome CyberSource did not give, an answer with no status
+     * included, comes back pending with `outcomeUnknown` set rather than failed (see
+     * {@see settleVoidOrReversal()}).
      *
      * The idempotency key is the request's own, else `timeout-void:` followed by the merchant
      * transaction id ({@see followUpKey()}), so it never repeats the key of the call it undoes.
      */
     public function timeoutVoid(TimeoutVoidRequest $request): PaymentResult
     {
-        return $this->settle(
+        return $this->settleVoidOrReversal(
             fn (): array => $this->client->post(
                 CybersourceEndpoint::TimeoutVoids->path(),
                 TimeoutVoidPayload::build($request),
@@ -637,15 +638,16 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * precondition: the original request must have carried a merchant transaction id. Without this,
      * a timed-out authorization strands a hold on the cardholder's card until the issuer expires it.
      *
-     * A timeout reversal whose own outcome CyberSource did not give comes back pending with
-     * `outcomeUnknown` set rather than failed (see {@see settle()}).
+     * A timeout reversal whose own outcome CyberSource did not give, an answer with no status
+     * included, comes back pending with `outcomeUnknown` set rather than failed (see
+     * {@see settleVoidOrReversal()}).
      *
      * The idempotency key is the request's own, else `timeout-reversal:` followed by the merchant
      * transaction id ({@see followUpKey()}), so it never repeats the key of the call it undoes.
      */
     public function timeoutReversal(TimeoutVoidRequest $request): PaymentResult
     {
-        return $this->settle(
+        return $this->settleVoidOrReversal(
             fn (): array => $this->client->post(
                 CybersourceEndpoint::TimeoutReversals->path(),
                 TimeoutVoidPayload::build($request),
@@ -2129,6 +2131,29 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
         return $this->settleWith(
             $call,
             fn (array $response): PaymentResult => $this->toPaymentResult($response, $successStatus),
+            fn (array $response): PaymentResult => $this->unknownOutcomeResult($context, $response),
+        );
+    }
+
+    /**
+     * Sends a void or a reversal and maps its answer, holding one with no known outcome as pending.
+     *
+     * As {@see settle()}, with one more answer held as unknown: a 2xx whose body carries no status.
+     * It does not say the void or reversal happened, so reading it as `$successStatus` would report
+     * a hold released or a payment cancelled that may still stand. A status CyberSource did send
+     * but this driver does not recognize still falls back to `$successStatus`.
+     *
+     * @param  Closure(): array<string, mixed>  $call  Sends the request and returns the decoded CyberSource answer.
+     * @param  string  $context  Operation label used in the message of an unknown outcome.
+     * @param  PaymentStatus  $successStatus  Voided or Reversed, assumed when CyberSource returns a status it does not recognize.
+     */
+    private function settleVoidOrReversal(Closure $call, string $context, PaymentStatus $successStatus): PaymentResult
+    {
+        return $this->settleWith(
+            $call,
+            fn (array $response): PaymentResult => blank($this->statusString($response))
+                ? $this->unknownOutcomeResult($context, $response)
+                : $this->toPaymentResult($response, $successStatus),
             fn (array $response): PaymentResult => $this->unknownOutcomeResult($context, $response),
         );
     }
