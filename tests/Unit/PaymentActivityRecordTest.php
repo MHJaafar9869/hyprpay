@@ -54,3 +54,17 @@ it('preserves a null status, outcome, and amount', function (): void {
 it('discards a row with an unknown gateway', function (): void {
     expect(PaymentActivityRecord::fromArray(['gateway' => 'not_a_gateway', 'operation' => 'PaymentCharged']))->toBeNull();
 });
+
+it('is successful only when the operation succeeded with a successful status', function (?PaymentStatus $status, ?bool $success, bool $expected): void {
+    $record = PaymentActivityRecord::make('PaymentCharged', GatewayName::CybersourceUnifiedCheckout, $status, $success, 'ORD', 'txn', null, null, '2026-08-24T00:00:00+00:00');
+
+    expect($record->isSuccessful())->toBe($expected);
+})->with([
+    'a capture' => [PaymentStatus::Captured, true, true],
+    'a pending payment that succeeded' => [PaymentStatus::Pending, true, true],
+    'a call with no known outcome' => [PaymentStatus::Pending, false, false],
+    'a decline' => [PaymentStatus::Declined, false, false],
+    'an unverified webhook reporting a capture' => [PaymentStatus::Captured, false, false],
+    'a record with no status' => [null, true, false],
+    'a record with no outcome' => [PaymentStatus::Captured, null, false],
+]);

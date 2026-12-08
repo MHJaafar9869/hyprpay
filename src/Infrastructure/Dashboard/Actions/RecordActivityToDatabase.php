@@ -23,6 +23,11 @@ use Throwable;
  * number. The one exception is `payment_attempts.api_responses`, which holds the operation's
  * redacted gateway HTTP calls when API-response recording is switched on, and stays null otherwise.
  *
+ * An outcome is successful only when {@see PaymentActivityRecord::isSuccessful()} says so. A call
+ * whose outcome the gateway did not give (Pending, but not successful) therefore records no
+ * payment and leaves its order unpaid, with its status Pending, until a later definite result for
+ * the same order reference settles it either way.
+ *
  * Best-effort: any database failure (a missing table, a dropped connection) is swallowed so
  * that capturing activity can never break the payment flow that produced it.
  */
@@ -44,7 +49,7 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
         try {
             $this->connection()->transaction(function (ConnectionInterface $db) use ($record): void {
                 $now = Carbon::now();
-                $successful = $record->status?->isSuccessful() === true;
+                $successful = $record->isSuccessful();
                 $invoiceId = $this->upsertInvoice($db, $record, $successful, $now);
 
                 $db->table($this->table('payment_attempts'))->insert($this->attemptRow($record, $invoiceId, $now));

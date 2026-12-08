@@ -99,6 +99,20 @@ final readonly class PaymentActivityRecord
     }
 
     /**
+     * Whether the operation succeeded with a successful outcome, the reading the dashboard counts and bills by.
+     *
+     * Both must hold: the operation reported success, and its status is one that does not decline
+     * or fail. The status alone is not enough. A call whose outcome the gateway did not give is
+     * Pending, which {@see PaymentStatus::isSuccessful()} counts as successful, but it did not
+     * succeed, so it must not mark an order paid. Nor does a record with no status (a vaulted card,
+     * a checkout session), or a webhook whose signature did not verify.
+     */
+    public function isSuccessful(): bool
+    {
+        return $this->success === true && $this->status?->isSuccessful() === true;
+    }
+
+    /**
      * Serialise the record to a primitive array for cache storage.
      *
      * @return array<string, mixed>

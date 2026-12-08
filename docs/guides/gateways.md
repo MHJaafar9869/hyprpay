@@ -832,6 +832,62 @@ This complements rather than replaces reconciling by reference:
 `findSuccessfulTransactionByReference` tells you *whether* a lost request settled and is eventually
 consistent; a timeout void *undoes* it, and acts immediately.
 
+You do not have to catch the timeout yourself to know you are in this case. When a call that moves
+money gets no outcome, the driver returns a pending result with `outcomeUnknown` `true`, never a
+decline or a failure. These calls are covered:
+
+| Call | Result |
+|---|---|
+| `charge`, `capture`, `chargeStoredCredential`, `chargeWallet`, `creditPayment`, `incrementAuthorization` | `PaymentResult` |
+| `refund`, `refundCapture` | `RefundResult` |
+| `pushFunds`, `pullFunds`, `refundPullFunds`, `reversePullFunds` | `FundsTransferResult` |
+
+The result has `status` `Pending`, `success` `false` and `outcomeUnknown` `true`, and keeps any
+transaction id, reconciliation id and reason CyberSource did send. A call gets no outcome when:
+
+- the answer was lost after the request went out (a read timeout, a connection reset). A transport
+  other than the bundled one is recognised when it throws a PSR-18
+  `Psr\Http\Client\NetworkExceptionInterface`;
+- CyberSource's edge answered `504`, or answered `502` with a body that carries no CyberSource
+  status (an empty body or an HTML error page). This includes a `504` whose body could not be read
+  before the timeout;
+- CyberSource answered `SERVER_ERROR`, `SERVER_TIMEOUT`, `SERVICE_TIMEOUT` or `PROCESSOR_TIMEOUT`;
+- an automatic retry (below) failed after an earlier attempt may have reached CyberSource. A charge
+  whose first attempt timed out and whose retries were refused, or a capture answered `504` and then
+  `503`, is still reported as unknown, not by its last attempt.
+
+The money may have moved, so hold the order, reconcile it, and do not let the payer pay again (or
+send the refund or transfer again) until you know. A connection that never opened (DNS failure,
+connection refused) on every attempt still throws, because nothing reached CyberSource.
+
+```php
+$result = $cybersource->charge($request);
+
+if ($result->outcomeUnknown) {
+    // Hold the order as pending; reconcile by reference, or timeoutReversal() on the
+    // merchantTransactionId, before you mark it failed or charge again.
+}
+```
+
+The automatic retries (`gateway.http.retries`) re-send a call that moves money only when it
+carries an idempotency key, which CyberSource deduplicates it by. The key is the request's
+`idempotencyKey` when set, and otherwise falls back as follows:
+
+| Call | Key sent |
+|---|---|
+| `charge`, `chargeStoredCredential`, `chargeWallet`, `creditPayment`, `incrementAuthorization`, `createSubscription` | `idempotencyKey`, else `orderReference` |
+| `pushFunds`, `pullFunds` | `idempotencyKey`, else `merchantTransactionId`, else `orderReference` |
+| `refundPullFunds`, `reversePullFunds` | `idempotencyKey`, else `orderReference` |
+| `timeoutVoid`, `timeoutReversal` | `idempotencyKey`, else `merchantTransactionId` |
+| `capture`, `refund`, `refundCapture`, `void`, `reverseAuthorization`, `voidCapture`, `voidCredit`, `voidRefund` | `idempotencyKey` only |
+
+A call that ends up with no key (for example a `capture` or `refund` without `idempotencyKey`, or a
+`charge` with neither `idempotencyKey` nor `orderReference`) is sent once. It is never re-sent after
+any response or after a failure that may have reached CyberSource, and is retried only when the
+connection provably never opened. Every other call, including the `POST`s that only read (a
+transaction search, a capture context or Microform session, a BIN lookup, and the 3-D Secure setup,
+enrolment and validation steps), is retried as usual.
+
 Finally, `refreshPaymentStatus` asks CyberSource to re-check with the **processor**, for the
 alternative payment methods that settle asynchronously — unlike `getTransaction`, which reads
 CyberSource's own record. Reach for it when the record looks stale rather than merely unfinished.

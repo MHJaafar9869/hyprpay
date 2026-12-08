@@ -13,6 +13,11 @@ namespace Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\Enu
  * search (TSS), reporting, Account Updater, BIN lookup, notification subscriptions, funds
  * transfer (OCT/AFT), and Visa Bank Account Validation (BAVS). Cases with an `{id}` placeholder
  * are resolved via path().
+ *
+ * The endpoints whose calls move money are listed in {@see movesMoney()}, the one place the
+ * driver reads that from: a call to one of them sent without an idempotency key must never be
+ * re-sent once it may have reached CyberSource. Every case is classified there, so a new endpoint
+ * cannot be added without deciding which side it is on.
  */
 enum CybersourceEndpoint: string
 {
@@ -20,6 +25,7 @@ enum CybersourceEndpoint: string
     case Sessions = '/uc/v1/sessions';
     case MicroformSessions = '/microform/v2/sessions';
     case Payments = '/pts/v2/payments';
+    case Payment = '/pts/v2/payments/{id}';
     case Captures = '/pts/v2/payments/{id}/captures';
     case Refunds = '/pts/v2/payments/{id}/refunds';
     case Voids = '/pts/v2/payments/{id}/voids';
@@ -94,5 +100,68 @@ enum CybersourceEndpoint: string
     public function path(string $id = '', string $childId = ''): string
     {
         return str_replace(['{id}', '{childId}'], [$id, $childId], $this->value);
+    }
+
+    /**
+     * Whether a call to this endpoint moves money, so that repeating it could move it twice.
+     *
+     * True for authorizations and charges (including stored-credential and wallet charges, all
+     * on the payments endpoint), incremental authorizations, captures, refunds, credits, voids and
+     * reversals (timeout ones included), push and pull funds transfers with their refunds and
+     * reversals, payouts, and subscription creation, which starts billing a card. Everything else
+     * either reads (a search, a lookup, a rate quote, a 3-D Secure step, a capture context) or
+     * manages a resource that holds no money (the vault, plans, webhooks, reports).
+     */
+    public function movesMoney(): bool
+    {
+        return match ($this) {
+            self::Payments, self::Payment, self::Captures, self::Refunds, self::Voids, self::Reversals,
+            self::Credits, self::CaptureRefunds, self::CaptureVoids, self::CreditVoids, self::RefundVoids,
+            self::TimeoutVoids, self::TimeoutReversals, self::PushFundsTransfer, self::PullFundsTransfer,
+            self::PullFundsRefund, self::PullFundsReversal, self::Payouts, self::Subscriptions => true,
+            self::CaptureContexts, self::Sessions, self::MicroformSessions, self::RefreshPaymentStatus,
+            self::PayoutFxRates, self::PayoutTransactionQuery, self::CurrencyConversion,
+            self::AuthenticationSetups, self::Authentications, self::AuthenticationResults,
+            self::InstrumentIdentifiers, self::InstrumentIdentifier, self::InstrumentIdentifierPaymentInstruments,
+            self::Customers, self::Customer, self::CustomerPaymentInstruments, self::CustomerPaymentInstrument,
+            self::Plans, self::Plan, self::PlanCode, self::PlanActivate, self::PlanDeactivate,
+            self::Subscription, self::SubscriptionCancel, self::SubscriptionSuspend, self::SubscriptionActivate,
+            self::SubscriptionPayments, self::TransactionDetails, self::TransactionSearch,
+            self::Reports, self::Report, self::ReportDownloads, self::ReportDefinitions, self::ReportDefinition,
+            self::ReportSubscriptions, self::ReportSubscription, self::AccountValidations, self::BinLookups,
+            self::Webhooks, self::Webhook, self::WebhookStatus, self::WebhookTest, self::WebhookProducts,
+            self::WebhookSymmetricKeys, self::AccountUpdaterBatches, self::AccountUpdaterBatchStatus,
+            self::AccountUpdaterBatchReport => false,
+        };
+    }
+
+    /**
+     * Whether a request path addresses an endpoint whose calls move money ({@see movesMoney()}).
+     *
+     * The query string is ignored, and each `{id}` or `{childId}` placeholder matches one path
+     * segment, so `/pts/v2/payments/123/refunds` is a refund while `/tss/v2/searches` is not.
+     *
+     * @param  string  $path  The request path, as built by {@see path()}, with or without a query string.
+     */
+    public static function movesMoneyAt(string $path): bool
+    {
+        $route = explode('?', $path, 2)[0];
+
+        return array_filter(
+            self::cases(),
+            static fn (self $endpoint): bool => $endpoint->movesMoney() && $endpoint->matches($route),
+        ) !== [];
+    }
+
+    /**
+     * Whether a path without its query string is this endpoint, with any placeholder filled in.
+     *
+     * @param  string  $route  Request path without its query string.
+     */
+    private function matches(string $route): bool
+    {
+        $pattern = str_replace(['\{id\}', '\{childId\}'], '[^/]+', preg_quote($this->value, '#'));
+
+        return preg_match("#\\A{$pattern}\\z#", $route) === 1;
     }
 }

@@ -8,7 +8,9 @@ use Hyprpay\Payments\Domain\Contract\HttpClient;
 use Hyprpay\Payments\Domain\Http\HttpRequest;
 use Hyprpay\Payments\Domain\Http\HttpResponse;
 use Hyprpay\Payments\Infrastructure\Support\Value;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
+use Illuminate\Http\Client\RequestException;
 
 /**
  * Adapter that fulfils the {@see HttpClient} port using Laravel's HTTP client.
@@ -35,6 +37,12 @@ final readonly class LaravelHttpClient implements HttpClient
      * Applies the request headers and timeout, attaches the body with its content
      * type when present, then returns the outcome as an {@see HttpResponse}.
      *
+     * When the response headers arrived but the transfer then failed (a timeout while the body
+     * was still being read), Laravel throws a {@see RequestException} that carries the response
+     * for an error status. Its response is returned like any other, so the caller reads the
+     * status (a 504, say) instead of an exception it does not expect from this port. Such a
+     * failure on a 2xx response stays a {@see ConnectionException}, which Laravel throws instead.
+     *
      * @param  HttpRequest  $request  The outbound request to dispatch.
      */
     public function send(HttpRequest $request): HttpResponse
@@ -48,7 +56,11 @@ final readonly class LaravelHttpClient implements HttpClient
             false => $pending,
         };
 
-        $response = $pending->send($request->method, $request->url);
+        try {
+            $response = $pending->send($request->method, $request->url);
+        } catch (RequestException $requestException) {
+            $response = $requestException->response;
+        }
 
         return new HttpResponse(
             status: $response->status(),
