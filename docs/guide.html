@@ -647,7 +647,12 @@
          <code>reason</code> code to localise your own copy, and keep the bank&#39;s own response for
          your logs and for support to quote back.</p>
       <div class="code">
-<pre><code><span class="k">if</span> (! <span class="v">$result</span>-&gt;success) {
+<pre><code><span class="k">if</span> (<span class="v">$result</span>-&gt;outcomeUnknown) {
+    <span class="c">// Not a decline: the charge may have gone through. Hold the order as pending and</span>
+    <span class="c">// reconcile it before you show an error or let the shopper pay again.</span>
+}
+
+<span class="k">if</span> (! <span class="v">$result</span>-&gt;success &amp;&amp; ! <span class="v">$result</span>-&gt;outcomeUnknown) {
     <span class="v">$decline</span> = <span class="t">DeclineClassifier</span>::<span class="fn">fromResult</span>(<span class="v">$result</span>);
 
     <span class="c">// What to show and what to do</span>

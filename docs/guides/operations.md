@@ -285,7 +285,12 @@ processor code.
 ```php
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\DeclineClassifier;
 
-if (! $result->success) {
+if ($result->outcomeUnknown) {
+    // Not a decline: the charge may have gone through. Hold the order as pending and
+    // reconcile it before you show an error or let the shopper pay again.
+}
+
+if (! $result->success && ! $result->outcomeUnknown) {
     $outcome = DeclineClassifier::fromResult($result);
 
     // What to show, and what to do
