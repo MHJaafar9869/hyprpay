@@ -34,7 +34,9 @@ final class Redactor
     /**
      * Body keys that carry cardholder data, 3-D Secure authentication values, or credentials
      * at any depth. The cryptogram family (cavv, and the names other schemes give it) belongs
-     * here as firmly as the CVV: PCI-DSS forbids retaining it once authorisation is done.
+     * here as firmly as the CVV: PCI-DSS forbids retaining it once authorisation is done. Wallet
+     * token data, encrypted card numbers, saved-card token ids and the payer's name, email, phone and
+     * billing and shipping addresses are masked too, so a recorded exchange never holds a payer's identity.
      *
      * @var list<string>
      */
@@ -45,6 +47,9 @@ final class Redactor
         'password', 'secret', 'sharedsecret', 'clientsecret', 'apikey', 'apitoken',
         'transactionkey', 'signature', 'authorization', 'accesstoken', 'refreshtoken',
         'accountnumber', 'iban', 'routingnumber', 'securekey', 'hashtoken', 'serverkey',
+        'walletdata', 'paymentdata', 'onlinepaymentcryptogram', 'applicationexpirationdate',
+        'authenticationdetails', 'encryptedcardnumber', 'expirydate', 'cardholdername', 'tokenid',
+        'email', 'customeremail', 'firstname', 'lastname', 'phonenumber', 'billingaddress', 'shippingaddress',
     ];
 
     /**

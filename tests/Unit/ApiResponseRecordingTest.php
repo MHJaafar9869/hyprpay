@@ -197,3 +197,30 @@ it('never keeps the 3-D Secure cryptogram, whatever the scheme calls it', functi
         ->and($decoded['eci'])->toBe('05')
         ->and($decoded['authenticationTransactionId'])->toBe('PA-1');
 });
+
+it('masks wallet token data, encrypted card numbers, saved-card tokens and payer identity', function (): void {
+    $decoded = json_decode((string) Redactor::body((string) json_encode([
+        'walletData' => '{"applicationPrimaryAccountNumber":"4111111111111111"}',
+        'order' => [
+            'orderId' => 'ord-1',
+            'tokenId' => 'tok-1',
+            'transactions' => [['encryptedCardNumber' => 'enc-blob', 'authenticationDetails' => ['cavv' => 'x']]],
+        ],
+        'paymentMethod' => ['cardholderName' => 'A Payer', 'expiryDate' => ['month' => '01', 'year' => '30'], 'brand' => 'Visa'],
+        'customer' => ['email' => 'payer@example.test', 'firstName' => 'A', 'lastName' => 'Payer', 'phoneNumber' => '+201000000000'],
+        'billingAddress' => ['street' => '1 Test Street', 'city' => 'Cairo'],
+        'shippingAddress' => ['street' => '2 Test Street', 'city' => 'Giza'],
+    ])), true);
+
+    expect($decoded['walletData'])->toBe(Redactor::MASK)
+        ->and($decoded['order']['orderId'])->toBe('ord-1')
+        ->and($decoded['order']['tokenId'])->toBe(Redactor::MASK)
+        ->and($decoded['order']['transactions'][0]['encryptedCardNumber'])->toBe(Redactor::MASK)
+        ->and($decoded['order']['transactions'][0]['authenticationDetails'])->toBe(Redactor::MASK)
+        ->and($decoded['paymentMethod']['cardholderName'])->toBe(Redactor::MASK)
+        ->and($decoded['paymentMethod']['expiryDate'])->toBe(Redactor::MASK)
+        ->and($decoded['paymentMethod']['brand'])->toBe('Visa')
+        ->and($decoded['customer'])->toBe(['email' => Redactor::MASK, 'firstName' => Redactor::MASK, 'lastName' => Redactor::MASK, 'phoneNumber' => Redactor::MASK])
+        ->and($decoded['billingAddress'])->toBe(Redactor::MASK)
+        ->and($decoded['shippingAddress'])->toBe(Redactor::MASK);
+});

@@ -105,7 +105,7 @@
           <article class="band-card"><p class="band-kicker">Ports &amp; adapters</p><h3>Bind only the port you want to replace.</h3><p>Ship the retrying Laravel transport in production, swap the in-memory fake in tests.</p></article>
           <article class="band-card"><p class="band-kicker">Raw REST + own signing</p><h3>No vendor SDKs in your lockfile.</h3><p>Every driver speaks the gateway&rsquo;s REST API directly and signs its own requests.</p></article>
           <article class="band-card"><p class="band-kicker">Minor units + strict types</p><h3>Money that never rounds.</h3><p>Amounts stay in minor units end to end, under PHPStan level max with a zero baseline.</p></article>
-          <article class="band-card"><p class="band-kicker">Idempotency + retries</p><h3>A retried write never double-charges.</h3><p>Every write carries a key routed to the gateway&rsquo;s own dedup, so retries are safe.</p></article>
+          <article class="band-card"><p class="band-kicker">Idempotency + retries</p><h3>Retries routed to the gateway&rsquo;s own dedup.</h3><p>Deduplicated where the gateway takes a key or reference. Money calls with neither are sent once by the drivers that mark them.</p></article>
           <article class="band-card"><p class="band-kicker">Typed events + one listener</p><h3>Every operation announces itself.</h3><p>Charge, capture, refund, vault and webhook each emit a queue-safe typed event.</p></article>
           </div>
           <div class="band-set band-dup" aria-hidden="true">
@@ -114,7 +114,7 @@
           <article class="band-card"><p class="band-kicker">Ports &amp; adapters</p><h3>Bind only the port you want to replace.</h3><p>Ship the retrying Laravel transport in production, swap the in-memory fake in tests.</p></article>
           <article class="band-card"><p class="band-kicker">Raw REST + own signing</p><h3>No vendor SDKs in your lockfile.</h3><p>Every driver speaks the gateway&rsquo;s REST API directly and signs its own requests.</p></article>
           <article class="band-card"><p class="band-kicker">Minor units + strict types</p><h3>Money that never rounds.</h3><p>Amounts stay in minor units end to end, under PHPStan level max with a zero baseline.</p></article>
-          <article class="band-card"><p class="band-kicker">Idempotency + retries</p><h3>A retried write never double-charges.</h3><p>Every write carries a key routed to the gateway&rsquo;s own dedup, so retries are safe.</p></article>
+          <article class="band-card"><p class="band-kicker">Idempotency + retries</p><h3>Retries routed to the gateway&rsquo;s own dedup.</h3><p>Deduplicated where the gateway takes a key or reference. Money calls with neither are sent once by the drivers that mark them.</p></article>
           <article class="band-card"><p class="band-kicker">Typed events + one listener</p><h3>Every operation announces itself.</h3><p>Charge, capture, refund, vault and webhook each emit a queue-safe typed event.</p></article>
           </div>
         </div>
@@ -153,7 +153,7 @@
   <section id="gateways" class="section">
     <div class="section-head reveal">
       <span class="section-no">02</span>
-      <h2>Ten gateways.<br />One <em>PaymentGatewayInterface</em>.</h2>
+      <h2>Eleven gateways.<br />One <em>PaymentGatewayInterface</em>.</h2>
       <p>Each driver extends <code>AbstractPaymentGateway</code> and implements the same fat contract.</p>
     </div>
 
@@ -614,10 +614,10 @@ composer require hyprpay/payments</code></pre></div>
     </div>
 
     <p class="start-foot reveal">
-      Retries are safe by construction: bodies are deterministic and every write carries an
-      idempotency key — routed to <code>v-c-idempotency-id</code>, <code>merchantRefNum</code>,
+      Bodies are deterministic, so a retry is deduplicated wherever the gateway takes an
+      idempotency key or reference: <code>v-c-idempotency-id</code>, <code>merchantRefNum</code>,
       <code>merchant_order_id</code>, or an <code>Idempotency-Key</code> / <code>PayPal-Request-Id</code>
-      header, per gateway.
+      header, per gateway. Money calls with neither are sent once by the drivers that mark them.
     </p>
   </section>
 

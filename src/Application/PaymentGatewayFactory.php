@@ -16,6 +16,7 @@ use Hyprpay\Payments\Infrastructure\Gateway\AuthorizeNet\AuthorizeNetGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\CybersourceUnifiedCheckoutGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\EventDispatchingGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\Fawry\FawryGateway;
+use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\LoggingGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\Mpgs\MpgsGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\Paylink\PaylinkGateway;
@@ -74,6 +75,7 @@ final readonly class PaymentGatewayFactory
             GatewayName::AuthorizeNet => new AuthorizeNetGateway($resolved, $this->http),
             GatewayName::Airwallex => new AirwallexGateway($resolved, $this->http),
             GatewayName::Tamara => new TamaraGateway($resolved, $this->http),
+            GatewayName::Geidea => new GeideaGateway($resolved, $this->http),
         };
 
         if ($this->events instanceof EventDispatcher) {

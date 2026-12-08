@@ -3,9 +3,17 @@
 declare(strict_types=1);
 
 use Firebase\JWT\JWT;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\NetworkTimeoutException;
+use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Exception\ResponseException;
+use GuzzleHttp\Exception\TransferException;
+use GuzzleHttp\Psr7\Request;
 use Hyprpay\Payments\Domain\Contract\CredentialResolver;
 use Hyprpay\Payments\Domain\Enum\GatewayName;
 use Hyprpay\Payments\Domain\ValueObject\GatewayCredentials;
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
 
 /**
  * A recording CredentialResolver that returns fixed credentials and notes when it ran.
@@ -122,4 +130,61 @@ function signedResultJwt(array $claims, string $kid = 'test-kid', ?string $priva
 function captureContextWithJwk(?array $jwk = null): string
 {
     return fakeJwt(['flx' => ['jwk' => $jwk ?? testResultJwtPublicJwk()]]);
+}
+
+/**
+ * Whether the installed Guzzle is version 8, which has its own exception for each transport failure.
+ *
+ * PHP 8.2 installs Guzzle 7, which has none of them and raises a ConnectException carrying cURL's
+ * transfer info instead.
+ */
+function guzzleEight(): bool
+{
+    return class_exists(NetworkTimeoutException::class);
+}
+
+/**
+ * A read timeout after the request was written, as the installed Guzzle raises it.
+ *
+ * Guzzle 8 raises a NetworkTimeoutException. Guzzle 7 raises a ConnectException whose cURL info has a
+ * non-zero request_size, the record that the request was written. Either way the gateway may have
+ * processed the call.
+ */
+function guzzleReadTimeout(string $url = 'https://gateway.test/charge'): TransferException
+{
+    $request = new Request('POST', $url);
+
+    return guzzleEight()
+        ? new NetworkTimeoutException('cURL error 28: Operation timed out', $request)
+        : new ConnectException('cURL error 28: Operation timed out', $request, null, ['errno' => 28, 'request_size' => 412]);
+}
+
+/**
+ * A refused connection, as the installed Guzzle raises it: nothing was sent.
+ *
+ * Guzzle 8 raises a ConnectException only when no connection was made. Guzzle 7 raises one for
+ * timeouts too, so the cURL info with a request_size of zero is what records that nothing was sent.
+ */
+function guzzleConnectionRefused(string $url = 'https://gateway.test/charge'): ConnectException
+{
+    $request = new Request('POST', $url);
+
+    return guzzleEight()
+        ? new ConnectException('cURL error 7: Failed to connect', $request)
+        : new ConnectException('cURL error 7: Failed to connect', $request, null, ['errno' => 7, 'request_size' => 0]);
+}
+
+/**
+ * A transfer that failed after the response headers arrived, as the installed Guzzle raises it.
+ *
+ * Guzzle 8 raises a ResponseException, here for a timeout while the body was read. Guzzle 7 raises
+ * a timeout as a ConnectException with no response, but any other cURL error after the headers,
+ * such as a connection reset while receiving, as a RequestException that carries the response.
+ * Either way Laravel's client hands back the response it got.
+ */
+function guzzleFailedBodyRead(RequestInterface $request, ResponseInterface $response): RequestException
+{
+    return guzzleEight()
+        ? new ResponseException('cURL error 28: Operation timed out after 30000 milliseconds', $request, $response)
+        : new RequestException('cURL error 56: Recv failure: Connection reset by peer', $request, $response, null, ['errno' => 56]);
 }

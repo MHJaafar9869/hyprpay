@@ -83,7 +83,7 @@ final class HyprpayTools
             ],
             [
                 'title' => 'Idempotency is short-lived — reconcile before a delayed retry',
-                'detail' => 'The v-c-idempotency-id header (sent by CybersourceClient on every write) only deduplicates within CyberSource\'s bounded retention window, so a retry spaced hours or days after the first attempt — a scheduled installment or a subscription rebill — is not caught by the key. Before such a retry, reconcile via Transaction Search: findSuccessfulTransactionByReference() (POST /tss/v2/searches, querying clientReferenceInformation.code) returns any prior AUTHORIZED/CAPTURED charge on the same reference so you adopt it instead of charging twice. TSS is eventually consistent (a lag of seconds to minutes), so it is reliable a day later but not for an immediate retry — send a stable per-attempt reference on the original charge so it stays findable.',
+                'detail' => 'The v-c-idempotency-id header (sent by CybersourceClient on every write that has a key) only deduplicates within CyberSource\'s bounded retention window, so a retry spaced hours or days after the first attempt (a scheduled installment or a subscription rebill) is not caught by the key. Before such a retry, reconcile via Transaction Search: findSuccessfulTransactionByReference() (POST /tss/v2/searches, querying clientReferenceInformation.code) returns any prior AUTHORIZED/CAPTURED charge on the same reference so you adopt it instead of charging twice. TSS is eventually consistent (a lag of seconds to minutes), so it is reliable a day later but not for an immediate retry. Send a stable per-attempt reference on the original charge so it stays findable.',
             ],
             [
                 'title' => 'PARTIAL_AUTHORIZED holds funds — reverse it, never treat it as paid',
@@ -246,6 +246,24 @@ final class HyprpayTools
             [
                 'title' => 'Bearer token auth; webhooks verify a shared Authorization header',
                 'detail' => 'Every request is authenticated with the merchant API/merchant token as an Authorization: Bearer header (config shared_secret). Tamara does not sign webhooks with an HMAC/JWT; instead it echoes the Authorization header value you registered for the webhook URL, so verifyWebhook() compares the inbound Authorization header against webhook_secret in constant time. Hosts: api-sandbox.tamara.co (test), api.tamara.co (live). Amounts are JSON numbers in major units ({amount, currency}).',
+            ],
+        ],
+        'geidea' => [
+            [
+                'title' => 'Hosted session, region config and an order reference on every payment',
+                'detail' => 'createCheckoutSession opens a payment session and returns its id as CheckoutSession::reference and the region script as clientLibrary; the browser starts the payment with both. orderReference is required on every Geidea payment: it is the merchant reference the order is looked up by. Config: merchant_id is the public key, shared_secret the API password, extra.region one of egypt, ksa or uae (picks the host and script), extra.callback_url the signed-callback URL, webhook_secret the callback secret when it differs from the API password. Amounts go out as exact two-decimal major units and an amount that cannot be written without rounding is refused.',
+            ],
+            [
+                'title' => 'chargeCard() is Geidea-only; build GeideaGateway directly',
+                'detail' => 'chargeCard(GeideaCardChargeRequest) charges a card the merchant keys in (optionally MOTO). It exists on GeideaGateway only, not on PaymentGatewayInterface, and the factory returns a decorator when events or logging are on, so construct GeideaGateway directly to call it. A charge made that way skips events and operation logging. A card the issuer challenges is not charged and its order is cancelled.',
+            ],
+            [
+                'title' => 'Saved cards: token|agreement[|TYPE]',
+                'detail' => 'Save a card by asking the hosted checkout for one (createToken), then charge it with chargeStoredCredential. paymentInstrumentId is token|agreement, or token|agreement|TYPE where TYPE is RECURRING or UNSCHEDULED (unscheduled when absent); GeideaSavedCard::reference() writes it. A card saved under a recurring agreement must be charged with RECURRING. A reference missing the token or agreement, or with an unknown type, is refused before any request.',
+            ],
+            [
+                'title' => 'Capture and void answer an empty object; callbacks sign only the order status',
+                'detail' => 'capture needs a pre-authorised order (Saudi platform, enabled per merchant). Capture and void answer a success with an empty 2xx object; any other answer must carry an order in the matching state or it reads as pending. verifyWebhook verifies an HMAC-SHA256 signature in the body, and only the order status is signed: a callback whose status is not Success reads as pending, so confirm with getTransaction() before releasing goods. findSuccessfulTransactionByReference returns null only when nothing settled and throws while an order under the reference is still open.',
             ],
         ],
     ];

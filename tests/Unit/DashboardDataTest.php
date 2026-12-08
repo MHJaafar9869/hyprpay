@@ -150,3 +150,18 @@ it('reports an empty lifecycle for an unknown reference', function (): void {
     expect(dashboardData()->lifecycle('NOPE'))
         ->toMatchArray(['found' => false, 'events' => []]);
 });
+
+/**
+ * A charge whose outcome the gateway did not give: Pending, but not successful.
+ */
+function unknownOutcomeRecord(): PaymentActivityRecord
+{
+    return PaymentActivityRecord::make('PaymentCharged', GatewayName::CybersourceUnifiedCheckout, PaymentStatus::Pending, false, 'ORD', 'txn', null, null, '2026-08-24T00:00:00+00:00');
+}
+
+it('does not count a call with no known outcome as successful', function (): void {
+    $data = dashboardData([statusRecord(PaymentStatus::Captured), unknownOutcomeRecord()]);
+
+    expect($data->overview(100)['stats'])->toMatchArray(['total' => 2, 'successful' => 1, 'successRate' => 50])
+        ->and($data->lifecycle('ORD')['summary']['successful'])->toBe(1);
+});

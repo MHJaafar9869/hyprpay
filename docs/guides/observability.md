@@ -98,6 +98,51 @@ With `enabled` off the factory returns bare drivers and nothing is dispatched. D
 through the framework-agnostic `Domain\Contract\EventDispatcher` port (the Laravel adapter
 forwards to the application's event dispatcher), so the core stays framework-independent.
 
+## The dashboard's payment store
+
+With the dashboard store on (`GATEWAY_DASHBOARD_STORE=true`) and its `database` driver, the
+built-in `RecordingPaymentEventListener` writes every payment event to four tables (prefixed
+`hyprpay_` by default):
+
+| Table | Holds |
+| --- | --- |
+| `payment_attempts` | One row for every event. This is the activity log the dashboard reads. |
+| `payments` | The money ledger: one row per authorization or sale, keyed by gateway and the gateway's transaction id. |
+| `invoices` | One row per order (gateway and order reference): its latest status, its amount, and whether it was paid. |
+| `webhooks` | One row for every received webhook. |
+
+The ledger changes only when money is taken or released:
+
+- A charge (`PaymentCharged`, `StoredCredentialCharged` or `WalletCharged`) that took the payer's
+  money, meaning `success` is true and the status is `Authorized` or `Captured`, writes its row
+  with its status and amount. A row that was already captured, voided or reversed keeps what it has.
+- A capture that took the money moves the row of the authorization it captures to `Captured`, with
+  the total captured so far as its amount. An authorization of 100 captured as 60 and then 40 reads
+  `Captured` 100, one captured once for 60 reads 60, and one incremented and captured for 150 reads
+  150. A capture of an authorization the store never saw (one authorized on a hosted page, say)
+  opens that row.
+- A void or reversal that succeeded sets the row of the transaction it releases to `Voided` or
+  `Reversed`, and keeps its amount, when the row is still authorized, or when it voids a sale
+  captured in one step. A release of what was left after a partial capture leaves the row
+  `Captured`, since that money was taken. A void that cancels a capture before it settles also
+  leaves the row `Captured`, because the amounts cannot tell a cancelled capture from what was left
+  after a partial one. The released amount is not compared, so a driver that releases only part of
+  a hold (PayTabs) reads `Reversed` while the rest is still held. A capture answered pending does
+  not move the row either, so a hold released after one reads `Voided` or `Reversed`, though that
+  capture may still take the money.
+- A refund, a webhook, and any event that is pending or whose outcome is unknown leave the ledger
+  alone. Refunds stay in `payment_attempts`.
+
+Rows are matched by transaction id only, never by order, so two authorizations on one order are two
+rows. The same event recorded twice leaves the ledger as if it was recorded once: a capture with
+the same transaction id, authorization, status and amount as one already recorded adds nothing. So
+two partial captures of the same amount that the gateway answers with the authorization's own id
+count once.
+
+An invoice's amount comes from the first event for the order that carries one (the checkout
+session or the charge), and captures, refunds and voids never change it. The invoice turns paid
+when a charge or capture for the order takes the money, and stays paid.
+
 ## Operation logging
 
 Enable operation logging to wrap every driver in a `LoggingGateway` that logs each call —

@@ -32,10 +32,10 @@ php artisan vendor:publish --tag=gateway-config
 ```
 
 A self-contained, multi-gateway payment SDK for PHP. One clean interface, a factory
-that resolves the right driver, and a swappable HTTP transport — with ten gateways
+that resolves the right driver, and a swappable HTTP transport. Eleven gateways are
 built in: **CyberSource Unified Checkout**, **Fawry**, **Paymob**, **PayLink**,
 **PayTabs**, **PayPal**, **Mastercard Payment Gateway Services**, **Authorize.Net**,
-**Airwallex**, and **Tamara**.
+**Airwallex**, **Tamara**, and **Geidea**.
 
 - **Domain-driven layering** — a pure `Domain` (contracts, commands, results, value
   objects, enums), a thin `Application` layer (`PaymentGatewayFactory`), and an
@@ -54,10 +54,12 @@ built in: **CyberSource Unified Checkout**, **Fawry**, **Paymob**, **PayLink**,
   PayPal OAuth 2.0 client credentials + API webhook-signature verification, Mastercard
   MPGS HTTP Basic auth, Authorize.Net name/transaction-key auth + HMAC-SHA512 webhooks,
   Airwallex API-access login token + HMAC-SHA256 webhooks, Tamara Bearer API token +
-  shared webhook-authorization header), so there are no heavy third-party gateway
+  shared webhook-authorization header, Geidea HTTP Basic + HMAC-SHA256 signed requests and callbacks), so there are no heavy third-party gateway
   dependencies.
 - **Deterministic & idempotent** — request bodies are built deterministically (no
-  hidden `uniqid()`/`time()`), and write operations carry an idempotency key.
+  hidden `uniqid()`/`time()`), and a retry is deduplicated where the gateway takes an
+  idempotency key or reference. Money calls with neither are sent once by the drivers that
+  mark them.
 - **Exact money** — amounts are carried as minor units and never rounded.
 - **Statically strict** — PHPStan **level max, zero baseline**; formatted with Pint;
   refactor-checked with Rector; 370+ Pest tests.
@@ -149,10 +151,10 @@ self-contained (inline CSS/JS, no build step) and publishable with
 
 ## Gateways
 
-Ten drivers behind one `PaymentGatewayInterface`: **CyberSource Unified Checkout**,
+Eleven drivers behind one `PaymentGatewayInterface`: **CyberSource Unified Checkout**,
 **Fawry**, **Paymob**, **PayLink**, **PayTabs**, **PayPal**, **Mastercard Payment
-Gateway Services**, **Authorize.Net**, **Airwallex**, and **Tamara** (buy now, pay
-later). Operations a gateway does not support throw
+Gateway Services**, **Authorize.Net**, **Airwallex**, **Tamara** (buy now, pay
+later), and **Geidea**. Operations a gateway does not support throw
 `UnsupportedOperationException`, so the same surface holds everywhere. A runnable sample
 per gateway and the full operation-support matrix live in the docs below.
 

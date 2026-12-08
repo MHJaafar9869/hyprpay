@@ -19,9 +19,19 @@ return [
     | HTTP transport
     |--------------------------------------------------------------------------
     |
-    | Applies to every gateway. Transient failures (HTTP 408/429/5xx and
-    | connection timeouts) are retried with exponential backoff — safe because
-    | requests are deterministic and idempotent. Set retries to 0 to disable.
+    | Applies to every gateway. Transient failures (HTTP 408, 429, 500, 502,
+    | 503 and 504, and connection timeouts) are retried with exponential
+    | backoff. Requests are built deterministically, so the gateway
+    | deduplicates a retry when the call carries an idempotency key or another
+    | reference it deduplicates by (such as the order reference). Not every
+    | call carries one. A driver can mark a call with no key as not replayable
+    | (CyberSource does so for a POST or PATCH that moves money, such as a
+    | charge, capture or refund, sent without one): it is then retried only
+    | when the connection provably never opened. Geidea's money calls carry no
+    | key, so its driver marks every one of them this way and each is sent
+    | once. A keyless call its driver does not mark (a Tamara capture or
+    | refund, for example) is retried like any other. Set retries to 0 to
+    | disable.
     | Enable logging to record request/response metadata (never headers or
     | bodies) through the application's PSR-3 logger.
     |
@@ -317,6 +327,22 @@ return [
             'extra' => [
                 'payment_type' => env('TAMARA_PAYMENT_TYPE', 'PAY_BY_INSTALMENTS'),
                 'instalments' => env('TAMARA_INSTALMENTS'),
+            ],
+        ],
+
+        'geidea' => [
+            'test_mode' => (bool) env('GEIDEA_TEST_MODE', true),
+            'merchant_id' => env('GEIDEA_PUBLIC_KEY'),
+            'shared_secret' => env('GEIDEA_API_PASSWORD'),
+            'webhook_secret' => env('GEIDEA_CALLBACK_SECRET'),
+
+            'country' => env('GEIDEA_COUNTRY', 'EG'),
+            'locale' => env('GEIDEA_LOCALE', 'en_US'),
+            'currency' => env('GEIDEA_CURRENCY', 'EGP'),
+
+            'extra' => [
+                'region' => env('GEIDEA_REGION', 'egypt'),
+                'callback_url' => env('GEIDEA_CALLBACK_URL'),
             ],
         ],
     ],

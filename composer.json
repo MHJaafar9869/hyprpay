@@ -1,6 +1,6 @@
 {
     "name": "hyprpay/payments",
-    "description": "Self-contained multi-gateway payment SDK. Drivers: CyberSource Unified Checkout, Fawry, Paymob, PayLink, PayTabs, PayPal, Mastercard MPGS, Authorize.Net, Airwallex, Tamara.",
+    "description": "Self-contained multi-gateway payment SDK. Drivers: CyberSource Unified Checkout, Fawry, Paymob, PayLink, PayTabs, PayPal, Mastercard MPGS, Authorize.Net, Airwallex, Tamara, Geidea.",
     "type": "library",
     "license": "MIT",
     "homepage": "https://mhjaafar9869.github.io/hyprpay/",
@@ -20,6 +20,7 @@
         "paypal",
         "airwallex",
         "tamara",
+        "geidea",
         "bnpl"
     ],
     "require": {

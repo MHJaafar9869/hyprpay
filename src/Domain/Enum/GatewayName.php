@@ -23,6 +23,7 @@ enum GatewayName: string
     case AuthorizeNet = 'authorize_net';
     case Airwallex = 'airwallex';
     case Tamara = 'tamara';
+    case Geidea = 'geidea';
 
     /**
      * Human-readable display name for the gateway.
@@ -42,6 +43,7 @@ enum GatewayName: string
             self::AuthorizeNet => 'Authorize.Net',
             self::Airwallex => 'Airwallex',
             self::Tamara => 'Tamara',
+            self::Geidea => 'Geidea',
         };
     }
 }

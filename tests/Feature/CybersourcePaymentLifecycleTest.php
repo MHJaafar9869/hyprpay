@@ -53,7 +53,8 @@ it('raises an existing hold rather than placing a second one', function (): void
         ->and($result->status)->toBe(PaymentStatus::Authorized)
         ->and($request?->method)->toBe('PATCH')
         ->and($request?->url)->toBe('https://apitest.cybersource.com/pts/v2/payments/pay_1')
-        ->and($request?->header('v-c-idempotency-id'))->toBe('ORDER-1')
+        ->and($request?->header('v-c-idempotency-id'))->toBeNull()
+        ->and($request?->replayable)->toBeFalse()
         ->and($body['orderInformation']['amountDetails'])->toBe([
             'additionalAmount' => '50.00',   // the amount to ADD, not the new total
             'currency' => 'USD',
@@ -86,13 +87,15 @@ it('credits a card with no original transaction behind it', function (): void {
         ]);
 });
 
-it('falls back to Refunded when a credit response carries no recognised status', function (): void {
-    [$gateway] = lifecycleGateway();
+it('falls back to Refunded when a credit response carries a status the driver does not recognise', function (): void {
+    [$gateway, $http] = lifecycleGateway();
+    $http->queueJson(['id' => 'cr_1', 'status' => 'NOT_A_KNOWN_STATUS'], 201);
 
     $result = $gateway->creditPayment(new CreditRequest(money: Money::minor(100, 'USD'), paymentInstrumentId: 'pi_1'));
 
     expect($result->status)->toBe(PaymentStatus::Refunded)
-        ->and($result->success)->toBeTrue();
+        ->and($result->success)->toBeTrue()
+        ->and($result->outcomeUnknown)->toBeFalse();
 });
 
 it('credits a vaulted instrument instead of a token', function (): void {
@@ -151,7 +154,7 @@ it('reverses a request whose reply never arrived, matching on the merchant trans
 
     expect($result->status)->toBe(PaymentStatus::Voided)
         ->and($request?->url)->toBe('https://apitest.cybersource.com/pts/v2/voids')
-        ->and($request?->header('v-c-idempotency-id'))->toBe('mtid-charge-1')
+        ->and($request?->header('v-c-idempotency-id'))->toBe('timeout-void:mtid-charge-1')
         ->and(lifecycleBody($http)['clientReferenceInformation'])->toBe([
             'code' => 'ORDER-9',
             'transactionId' => 'mtid-charge-1',
@@ -161,7 +164,8 @@ it('reverses a request whose reply never arrived, matching on the merchant trans
     $reversed = $gateway->timeoutReversal(new TimeoutVoidRequest(merchantTransactionId: 'mtid-charge-1'));
 
     expect($reversed->status)->toBe(PaymentStatus::Reversed)
-        ->and($http->lastRequest()?->url)->toBe('https://apitest.cybersource.com/pts/v2/reversals');
+        ->and($http->lastRequest()?->url)->toBe('https://apitest.cybersource.com/pts/v2/reversals')
+        ->and($http->lastRequest()?->header('v-c-idempotency-id'))->toBe('timeout-reversal:mtid-charge-1');
 });
 
 it('sends the merchant transaction id on the calls a timeout void can later reverse', function (): void {

@@ -21,12 +21,14 @@ final readonly class HttpRequest
      * @param  string  $url  Fully-qualified request URL.
      * @param  array<string, string>  $headers  Request headers keyed by header name.
      * @param  string|null  $body  Raw request body, or null when the request has none.
+     * @param  bool  $replayable  Whether a transport decorator may send the request again after a failure that may have reached the server. A driver sets it to false on a non-idempotent call that carries no idempotency key, so a retry can never repeat a charge, a capture or a refund. A failure that proves the request never left (a DNS failure, a refused connection) may still be retried.
      */
     public function __construct(
         public string $method,
         public string $url,
         public array $headers = [],
         public ?string $body = null,
+        public bool $replayable = true,
     ) {}
 
     /**

@@ -73,7 +73,7 @@ it('pushes funds to a recipient card with the transfer purpose declared', functi
         ->and($result->approvalCode)->toBe('831000')
         ->and($request?->method)->toBe('POST')
         ->and($request?->url)->toBe('https://apitest.cybersource.com/pts/v1/push-funds-transfer')
-        ->and($request?->header('v-c-idempotency-id'))->toBe('mtid-push-1')
+        ->and($request?->header('v-c-idempotency-id'))->toBe('push-funds:mtid-push-1')
         ->and($body['processingInformation']['businessApplicationId'])->toBe('PP')
         ->and($body['orderInformation']['amountDetails'])->toBe(['totalAmount' => '250.00', 'currency' => 'USD'])
         ->and($body['recipientInformation']['paymentInformation']['card'])->toBe([
