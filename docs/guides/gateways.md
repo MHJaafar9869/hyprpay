@@ -783,6 +783,29 @@ This complements rather than replaces reconciling by reference:
 `findSuccessfulTransactionByReference` tells you *whether* a lost request settled and is eventually
 consistent; a timeout void *undoes* it, and acts immediately.
 
+You do not have to catch the timeout yourself to know you are in this case. When `charge`,
+`capture`, `chargeStoredCredential`, `chargeWallet` or `creditPayment` gets no outcome (the answer
+was lost after the request went out, CyberSource's edge answered `504`, or CyberSource answered
+`SERVER_ERROR`, `SERVER_TIMEOUT`, `SERVICE_TIMEOUT` or `PROCESSOR_TIMEOUT`), the driver returns a
+`PaymentResult` with `status` `Pending`, `success` `false` and `outcomeUnknown` `true`, never a
+decline or a failure. The money may have moved, so hold the order, reconcile it, and do not let the
+payer pay again until you know. A connection that never opened (DNS failure, connection refused)
+still throws, because nothing reached CyberSource.
+
+```php
+$result = $cybersource->charge($request);
+
+if ($result->outcomeUnknown) {
+    // Hold the order as pending; reconcile by reference, or timeoutReversal() on the
+    // merchantTransactionId, before you mark it failed or charge again.
+}
+```
+
+The automatic retries (`gateway.http.retries`) never re-send a call like this once it may have
+reached CyberSource, unless it carries an idempotency key: a `POST` or `PATCH` without
+`idempotencyKey` (for example a `capture` or `refund` sent without one) is sent once, and retried
+only when the connection provably never opened.
+
 Finally, `refreshPaymentStatus` asks CyberSource to re-check with the **processor**, for the
 alternative payment methods that settle asynchronously — unlike `getTransaction`, which reads
 CyberSource's own record. Reach for it when the record looks stale rather than merely unfinished.

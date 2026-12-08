@@ -13,6 +13,7 @@ Reference for every output DTO under `Hyprpay\Payments\Domain\Result`. Each is a
 | `$code` | `?string` | `null` | Gateway response/status code |
 | `$message` | `?string` | `null` | Human-readable gateway response message |
 | `$raw` | `array<string,mixed>` | `[]` | Raw gateway response payload |
+| `$outcomeUnknown` | `bool` | `false` | True when the gateway gave no outcome (answer lost after sending, HTTP 504, or a server/service/processor timeout), so the call may still have been processed. The status is then `Pending` and `success` is `false`: reconcile before treating it as failed or sending it again |
 
 No public methods.
 

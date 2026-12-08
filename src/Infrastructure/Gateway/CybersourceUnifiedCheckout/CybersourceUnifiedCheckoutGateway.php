@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout;
 
+use Closure;
 use Hyprpay\Payments\Domain\AbstractPaymentGateway;
 use Hyprpay\Payments\Domain\Command\BinLookupRequest;
 use Hyprpay\Payments\Domain\Command\CaptureRequest;
@@ -60,6 +61,7 @@ use Hyprpay\Payments\Domain\Enum\SubscriptionStatus;
 use Hyprpay\Payments\Domain\Enum\WebhookSecurityType;
 use Hyprpay\Payments\Domain\Enum\WebhookStatus;
 use Hyprpay\Payments\Domain\Event\PayerAuthenticationEciRejected;
+use Hyprpay\Payments\Domain\Exception\GatewayRequestException;
 use Hyprpay\Payments\Domain\Result\AccountUpdaterBatch;
 use Hyprpay\Payments\Domain\Result\BankAccountValidationResult;
 use Hyprpay\Payments\Domain\Result\BinLookupResult;
@@ -128,6 +130,7 @@ use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\Payloads\
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\Payloads\WalletPaymentPayload;
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\Payloads\WebhookPayload;
 use Hyprpay\Payments\Infrastructure\Support\Value;
+use Throwable;
 
 /**
  * CyberSource Unified Checkout payment gateway adapter.
@@ -292,29 +295,35 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     /**
      * Authorizes (and optionally captures) a payment via the CyberSource payments
      * endpoint, returning the mapped PaymentResult.
+     *
+     * A charge whose outcome CyberSource did not give comes back pending with
+     * `outcomeUnknown` set rather than failed (see {@see settle()}).
      */
     public function charge(ChargeRequest $request): PaymentResult
     {
-        return $this->toPaymentResult($this->client->post(
+        return $this->settle(fn (): array => $this->client->post(
             CybersourceEndpoint::Payments->path(),
             PaymentPayload::build($request),
             'charge',
             $request->idempotencyKey ?? $request->orderReference,
-        ));
+        ), 'charge');
     }
 
     /**
      * Captures a previously authorized payment identified by the request's
      * transaction id, returning the mapped PaymentResult.
+     *
+     * A capture whose outcome CyberSource did not give comes back pending with
+     * `outcomeUnknown` set rather than failed (see {@see settle()}).
      */
     public function capture(CaptureRequest $request): PaymentResult
     {
-        return $this->toPaymentResult($this->client->post(
+        return $this->settle(fn (): array => $this->client->post(
             CybersourceEndpoint::Captures->path($request->transactionId),
             CapturePayload::build($request),
             'capture',
             $request->idempotencyKey,
-        ));
+        ), 'capture');
     }
 
     /**
@@ -406,16 +415,20 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * which is why processors watch them and why it belongs behind payout-grade authorisation
      * rather than refund-grade. Use it for goodwill payments, rebates, settlements, or a refund
      * whose original transaction is beyond the gateway's refund window.
+     *
+     * A credit whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
+     * set rather than failed (see {@see settle()}).
      */
     public function creditPayment(CreditRequest $request): PaymentResult
     {
-        return $this->toPaymentResult(
-            $this->client->post(
+        return $this->settle(
+            fn (): array => $this->client->post(
                 CybersourceEndpoint::Credits->path(),
                 CreditPayload::build($request),
                 'credit payment',
                 $request->idempotencyKey ?? $request->orderReference,
             ),
+            'credit payment',
             PaymentStatus::Refunded,
         );
     }
@@ -810,15 +823,18 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     /**
      * Charges a previously vaulted instrument (merchant-initiated / stored-credential
      * transaction) against the payments endpoint, returning the mapped PaymentResult.
+     *
+     * A charge whose outcome CyberSource did not give comes back pending with
+     * `outcomeUnknown` set rather than failed (see {@see settle()}).
      */
     public function chargeStoredCredential(StoredCredentialChargeRequest $request): PaymentResult
     {
-        return $this->toPaymentResult($this->client->post(
+        return $this->settle(fn (): array => $this->client->post(
             CybersourceEndpoint::Payments->path(),
             StoredCredentialPayload::build($request),
             'charge stored credential',
             $request->idempotencyKey ?? $request->orderReference,
-        ));
+        ), 'charge stored credential');
     }
 
     /**
@@ -1097,15 +1113,18 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     /**
      * Charges a digital-wallet token (Apple Pay / Google Pay) by forwarding the encrypted
      * token as fluidData for CyberSource to decrypt, returning the mapped PaymentResult.
+     *
+     * A charge whose outcome CyberSource did not give comes back pending with
+     * `outcomeUnknown` set rather than failed (see {@see settle()}).
      */
     public function chargeWallet(WalletChargeRequest $request): PaymentResult
     {
-        return $this->toPaymentResult($this->client->post(
+        return $this->settle(fn (): array => $this->client->post(
             CybersourceEndpoint::Payments->path(),
             WalletPaymentPayload::build($request),
             'charge wallet',
             $request->idempotencyKey ?? $request->orderReference,
-        ));
+        ), 'charge wallet');
     }
 
     /**
@@ -1960,6 +1979,57 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             transactionId: $transactionId,
             status: filled($statusString) ? CybersourceTransactionStatus::toPaymentStatusOrFailed($statusString) : null,
             payload: $payload,
+        );
+    }
+
+    /**
+     * Sends a call that moves money and maps its answer, holding one with no known outcome as pending.
+     *
+     * When the answer is lost after the request may have left, or CyberSource says it does not
+     * know the outcome ({@see UnknownOutcome}), the call is not reported as declined or failed:
+     * the money may have moved. It comes back as {@see unknownOutcomeResult()} instead. A refusal,
+     * a connection that never opened, and any other failure propagate unchanged.
+     *
+     * @param  Closure(): array<string, mixed>  $call  Sends the request and returns the decoded CyberSource answer.
+     * @param  string  $context  Operation label used in the message of an unknown outcome.
+     * @param  PaymentStatus|null  $successStatus  Status to assume on success when CyberSource returns none recognized.
+     */
+    private function settle(Closure $call, string $context, ?PaymentStatus $successStatus = null): PaymentResult
+    {
+        try {
+            $response = $call();
+        } catch (Throwable $throwable) {
+            return UnknownOutcome::inFailure($throwable)
+                ? $this->unknownOutcomeResult($context, $throwable instanceof GatewayRequestException ? $throwable->response : [])
+                : throw $throwable;
+        }
+
+        return UnknownOutcome::inResponse($response)
+            ? $this->unknownOutcomeResult($context, $response)
+            : $this->toPaymentResult($response, $successStatus);
+    }
+
+    /**
+     * The result for a call whose outcome CyberSource did not give.
+     *
+     * Pending, with `outcomeUnknown` set and `success` false: the call was not confirmed, but it
+     * may have been processed, so the caller must reconcile it (by order reference, or with a
+     * timeout void or reversal on the merchant transaction id) before treating it as failed or
+     * sending it again. Any transaction id and reason CyberSource did return are kept.
+     *
+     * @param  string  $context  Operation label used in the message.
+     * @param  array<string, mixed>  $response  Decoded CyberSource answer, or an empty array when none arrived.
+     */
+    private function unknownOutcomeResult(string $context, array $response): PaymentResult
+    {
+        return new PaymentResult(
+            success: false,
+            status: PaymentStatus::Pending,
+            transactionId: $this->transactionId($response),
+            code: $this->reasonCode($response) ?? Value::nullableString($response['reason'] ?? null),
+            message: "{$context}: CyberSource gave no outcome for this request, which may still have been processed. Reconcile it before treating it as failed or sending it again.",
+            raw: $response,
+            outcomeUnknown: true,
         );
     }
 

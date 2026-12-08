@@ -189,6 +189,11 @@ final readonly class CybersourceClient
      * header. CyberSource does not require this header to be part of the signed
      * header set, so it is attached after signing.
      *
+     * A POST or PATCH sent without an idempotency key is marked not replayable: CyberSource
+     * has nothing to deduplicate it by, so a retry after a lost answer or a 5xx could repeat
+     * a charge, a capture or a refund. GET, PUT and DELETE are idempotent by definition, and
+     * a keyed write is deduplicated by CyberSource, so both stay replayable.
+     *
      * @param  string|null  $payload  Raw request body, or null for bodyless (GET/DELETE) requests.
      * @param  string|null  $idempotencyKey  Optional idempotency key for safe retries.
      * @param  string|null  $accept  Accept header override for a non-JSON response (a report file).
@@ -210,7 +215,13 @@ final readonly class CybersourceClient
 
         $url = sprintf('https://%s%s', $this->credentials->host, $path);
 
-        return $this->http->send(new HttpRequest($method, $url, $headers, $payload));
+        return $this->http->send(new HttpRequest(
+            $method,
+            $url,
+            $headers,
+            $payload,
+            replayable: filled($idempotencyKey) || ! in_array($method, ['POST', 'PATCH'], true),
+        ));
     }
 
     /**

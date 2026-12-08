@@ -1,0 +1,85 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout;
+
+use Hyprpay\Payments\Domain\Exception\GatewayRequestException;
+use Hyprpay\Payments\Domain\Result\PaymentResult;
+use Hyprpay\Payments\Infrastructure\Http\TransportFailure;
+use Hyprpay\Payments\Infrastructure\Support\Value;
+use Throwable;
+
+/**
+ * Tells a CyberSource call whose outcome is unknown apart from one that was refused.
+ *
+ * A call that moves money can end in three ways: it was processed, it was refused, or nobody
+ * can say. The third is not a refusal. The request may have reached the processor and been
+ * approved after the answer was lost, so reporting it as failed invites the payer to pay again
+ * and be charged twice. The gateway maps it to a pending {@see PaymentResult} with
+ * `outcomeUnknown` set instead.
+ *
+ * The outcome is unknown when:
+ *  - the answer was lost: the transport failed after the request may have left this server
+ *    (a read timeout, a connection reset). A connection that never opened is still a failure,
+ *    see {@see TransportFailure::neverSent()};
+ *  - CyberSource's edge answered HTTP 504, having stopped waiting for the payment service;
+ *  - CyberSource answered with status `SERVER_ERROR`, or with the reason `SERVER_TIMEOUT`,
+ *    `SERVICE_TIMEOUT` or `PROCESSOR_TIMEOUT`, in a 2xx or an error body. These say the request
+ *    was received and something timed out or broke before a decision was returned.
+ *
+ * Pure and side-effect free.
+ */
+final class UnknownOutcome
+{
+    /**
+     * HTTP status of a gateway timeout: an intermediary stopped waiting for CyberSource's answer.
+     */
+    private const GATEWAY_TIMEOUT = 504;
+
+    /**
+     * Response statuses that leave the outcome unknown.
+     *
+     * @var list<string>
+     */
+    private const STATUSES = ['SERVER_ERROR'];
+
+    /**
+     * Response reasons that leave the outcome unknown.
+     *
+     * @var list<string>
+     */
+    private const REASONS = ['SERVER_TIMEOUT', 'SERVICE_TIMEOUT', 'PROCESSOR_TIMEOUT'];
+
+    /**
+     * Whether a decoded CyberSource answer says it does not know the outcome.
+     *
+     * Reads the top-level `status`, and the reason from `errorInformation.reason` (a 2xx body) or
+     * the top-level `reason` (an error body).
+     *
+     * @param  array<string, mixed>  $response  Decoded CyberSource response body.
+     */
+    public static function inResponse(array $response): bool
+    {
+        $status = strtoupper(Value::string(data_get($response, 'status')));
+        $reason = strtoupper(Value::string(data_get($response, 'errorInformation.reason') ?? data_get($response, 'reason')));
+
+        return in_array($status, self::STATUSES, true) || in_array($reason, self::REASONS, true);
+    }
+
+    /**
+     * Whether a failure thrown while sending the call leaves its outcome unknown.
+     *
+     * A {@see GatewayRequestException} is read from its HTTP status and decoded body; any other
+     * throwable counts only when it is a transport failure that may have been sent. Everything
+     * else (a refusal, a programming error) is a real failure and is left to propagate.
+     *
+     * @param  Throwable  $exception  The failure the CyberSource client threw.
+     */
+    public static function inFailure(Throwable $exception): bool
+    {
+        return $exception instanceof GatewayRequestException
+            ? $exception->status === self::GATEWAY_TIMEOUT || self::inResponse($exception->response)
+            : TransportFailure::is($exception) && ! TransportFailure::neverSent($exception);
+    }
+}

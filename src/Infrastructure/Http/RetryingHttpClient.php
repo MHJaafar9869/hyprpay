@@ -15,10 +15,17 @@ use Throwable;
  *
  * Wraps any {@see HttpClient} and re-sends the request when the inner client returns
  * a retryable status (by default 408, 429, and 5xx) or throws one of the configured
- * retryable exceptions (e.g. a connection timeout). Because the SDK builds requests
- * deterministically and carries idempotency keys, replaying a failed write is safe —
- * the gateway deduplicates it. Backoff doubles each attempt (`baseDelayMs * 2^(n-1)`);
- * the sleep function is injectable so tests run without real delay.
+ * retryable exceptions (e.g. a connection timeout). The SDK builds requests
+ * deterministically, so a write that carries an idempotency key is deduplicated by the
+ * gateway when it is replayed.
+ *
+ * A request marked not replayable ({@see HttpRequest::$replayable}: a non-idempotent call
+ * with no idempotency key, such as a capture or refund sent without one) is never sent
+ * again once it may have reached the gateway. Any response it gets is returned as is, and
+ * a thrown failure is retried only when it proves the request never left this server
+ * ({@see TransportFailure::neverSent()}), because a lost answer may hide a charge that
+ * went through. Backoff doubles each attempt (`baseDelayMs * 2^(n-1)`); the sleep function
+ * is injectable so tests run without real delay.
  */
 final readonly class RetryingHttpClient implements HttpClient
 {
@@ -50,6 +57,9 @@ final readonly class RetryingHttpClient implements HttpClient
 
     /**
      * Send the request, retrying transient failures until it succeeds or attempts run out.
+     *
+     * A request that is not replayable is returned on its first response, whatever the
+     * status, since a response means it reached the gateway.
      */
     public function send(HttpRequest $request): HttpResponse
     {
@@ -59,7 +69,7 @@ final readonly class RetryingHttpClient implements HttpClient
             try {
                 $response = $this->inner->send($request);
             } catch (Throwable $exception) {
-                if ($attempt >= $this->maxAttempts || ! $this->shouldRetryException($exception)) {
+                if ($attempt >= $this->maxAttempts || ! $this->shouldRetryException($request, $exception)) {
                     throw $exception;
                 }
 
@@ -69,7 +79,7 @@ final readonly class RetryingHttpClient implements HttpClient
                 continue;
             }
 
-            if ($attempt >= $this->maxAttempts || ! $this->isRetryableStatus($response->status)) {
+            if ($attempt >= $this->maxAttempts || ! $request->replayable || ! $this->isRetryableStatus($response->status)) {
                 return $response;
             }
 
@@ -78,13 +88,24 @@ final readonly class RetryingHttpClient implements HttpClient
         }
     }
 
+    /**
+     * Whether the response status is one of the configured retryable statuses.
+     */
     private function isRetryableStatus(int $status): bool
     {
         return in_array($status, $this->retryableStatuses, true);
     }
 
-    private function shouldRetryException(Throwable $exception): bool
+    /**
+     * Whether a thrown failure may be retried: it must be a configured retryable type and, for a
+     * request that is not replayable, prove that the request never left this server.
+     */
+    private function shouldRetryException(HttpRequest $request, Throwable $exception): bool
     {
+        if (! $request->replayable && ! TransportFailure::neverSent($exception)) {
+            return false;
+        }
+
         foreach ($this->retryableExceptions as $retryable) {
             if ($exception instanceof $retryable) {
                 return true;

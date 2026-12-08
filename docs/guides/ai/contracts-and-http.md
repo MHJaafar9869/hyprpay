@@ -25,7 +25,7 @@ The remaining ports (`HttpClient`, `CredentialResolver`, `EventDispatcher`), the
 
 - `final readonly class HttpRequest` — immutable description of an outbound HTTP request passed to the `HttpClient` port.
 - Constructor:
-  - `__construct(public string $method, public string $url, public array $headers = [], public ?string $body = null)` — `$method` = HTTP verb; `$url` fully-qualified; `$headers` is `array<string, string>`; `$body` raw or `null`.
+  - `__construct(public string $method, public string $url, public array $headers = [], public ?string $body = null, public bool $replayable = true)` — `$method` = HTTP verb; `$url` fully-qualified; `$headers` is `array<string, string>`; `$body` raw or `null`; `$replayable` false marks a non-idempotent call with no idempotency key, which `RetryingHttpClient` never re-sends once it may have reached the gateway.
 - Methods:
   - `header(string $name): ?string` — return a request header value, or `null` when unset.
   - `hasBody(): bool` — whether the request carries a body (`$body !== null`).
@@ -76,11 +76,11 @@ RetryingHttpClient → LoggingHttpClient → RateLimitingHttpClient → LaravelH
 
 ### `RetryingHttpClient`
 
-- `final readonly class RetryingHttpClient implements HttpClient` — retries transient failures with exponential backoff. Re-sends when the inner client returns a retryable status or throws a configured retryable exception. Safe to replay writes (deterministic requests + idempotency keys → gateway deduplicates). Backoff = `baseDelayMs * 2^(n-1)`; sleeper injectable.
+- `final readonly class RetryingHttpClient implements HttpClient` — retries transient failures with exponential backoff. Re-sends when the inner client returns a retryable status or throws a configured retryable exception. A keyed write is safe to replay (deterministic requests + idempotency keys → gateway deduplicates). A request with `replayable: false` is never re-sent after a response, and after a thrown failure only when `TransportFailure::neverSent()` proves it never left (refused connection, DNS failure). Backoff = `baseDelayMs * 2^(n-1)`; sleeper injectable.
 - Constructor:
   - `__construct(private HttpClient $inner, private int $maxAttempts = 3, private int $baseDelayMs = 200, private array $retryableStatuses = [408, 429, 500, 502, 503, 504], private array $retryableExceptions = [], ?Closure $sleeper = null)` — `$maxAttempts` counts the first try; `$retryableExceptions` is `array<int, class-string<Throwable>>`; `$sleeper` is `Closure(int): void` (microseconds, defaults to `usleep()`).
 - `send(HttpRequest $request): HttpResponse` — loops: on throw, rethrows if attempts exhausted or exception not retryable, else backs off and retries; on response, returns if attempts exhausted or status not retryable, else backs off and retries.
-- Private helpers: `isRetryableStatus(int $status): bool`; `shouldRetryException(Throwable $exception): bool`; `backoff(int $attempt): void`.
+- Private helpers: `isRetryableStatus(int $status): bool`; `shouldRetryException(HttpRequest $request, Throwable $exception): bool`; `backoff(int $attempt): void`.
 
 ### `FakeHttpClient` (test double)
 

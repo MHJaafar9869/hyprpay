@@ -2,11 +2,14 @@
 
 declare(strict_types=1);
 
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Psr7\Request;
 use Hyprpay\Payments\Domain\Contract\HttpClient;
 use Hyprpay\Payments\Domain\Http\HttpRequest;
 use Hyprpay\Payments\Domain\Http\HttpResponse;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\RetryingHttpClient;
+use Illuminate\Http\Client\ConnectionException;
 
 /**
  * Inner HttpClient double that throws a given exception for the first N calls,
@@ -151,4 +154,52 @@ it('sleeps for an exponential backoff schedule between retries', function (): vo
     retrying($fake, maxAttempts: 3, baseDelayMs: 200, sleeper: $recorder)->send(retryRequest());
 
     expect($delays)->toBe([200000, 400000]);
+});
+
+/**
+ * A POST that carries no idempotency key, which the driver marks as not replayable.
+ */
+function unreplayableRequest(): HttpRequest
+{
+    return new HttpRequest('POST', 'https://gateway.test/charge', replayable: false);
+}
+
+it('never resends a request that is not replayable after a retryable status', function (): void {
+    $fake = (new FakeHttpClient)
+        ->queue(new HttpResponse(503, '{}'))
+        ->queue(new HttpResponse(200, '{}'));
+
+    $response = retrying($fake, maxAttempts: 3)->send(unreplayableRequest());
+
+    expect($response->status)->toBe(503)
+        ->and($fake->requestCount())->toBe(1);
+});
+
+it('never resends a request that is not replayable after a failure that may have been sent', function (): void {
+    $inner = new ThrowingHttpClient(
+        new RetryableTransportException('operation timed out'),
+        failures: 1,
+        response: new HttpResponse(200, '{}'),
+    );
+
+    $client = retrying($inner, maxAttempts: 3, retryableExceptions: [RetryableTransportException::class]);
+
+    expect(fn (): HttpResponse => $client->send(unreplayableRequest()))
+        ->toThrow(RetryableTransportException::class);
+
+    expect($inner->calls())->toBe(1);
+});
+
+it('resends a request that is not replayable when the connection never opened', function (): void {
+    $refused = new ConnectionException(
+        'cURL error 7: Failed to connect',
+        0,
+        new ConnectException('cURL error 7: Failed to connect', new Request('POST', 'https://gateway.test/charge')),
+    );
+    $inner = new ThrowingHttpClient($refused, failures: 1, response: new HttpResponse(200, '{"ok":true}'));
+
+    $response = retrying($inner, maxAttempts: 3, retryableExceptions: [ConnectionException::class])->send(unreplayableRequest());
+
+    expect($response->status)->toBe(200)
+        ->and($inner->calls())->toBe(2);
 });

@@ -224,6 +224,7 @@ Every class, interface, enum, and trait in `hyprpay/payments`, grouped by namesp
 
 - **`CybersourceClient`** _class_ — Low-level HTTP client for the CyberSource REST API.
 - **`CybersourceUnifiedCheckoutGateway`** _class_ — CyberSource Unified Checkout payment gateway adapter.
+- **`UnknownOutcome`** _class_ — Tells a CyberSource call whose outcome is unknown apart from one that was refused.
 
 ## `Infrastructure\Gateway\CybersourceUnifiedCheckout\Concerns`
 
@@ -412,6 +413,7 @@ Every class, interface, enum, and trait in `hyprpay/payments`, grouped by namesp
 - **`LoggingHttpClient`** _class_ — HttpClient decorator that logs request/response metadata via a PSR-3 logger.
 - **`RateLimitingHttpClient`** _class_ — HttpClient decorator that throttles outbound requests with a token bucket.
 - **`RetryingHttpClient`** _class_ — HttpClient decorator that retries transient failures with exponential backoff.
+- **`TransportFailure`** _class_ — Reads a failure the HTTP transport threw instead of returning a response.
 
 ## `Infrastructure\Support`
 
