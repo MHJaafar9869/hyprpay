@@ -126,6 +126,12 @@ final readonly class PaymentActivityRecord
      * the gateway did not give. A refund, void or reversal gives money back or releases a hold, so
      * it never marks an order paid. Nor does a webhook whose signature did not verify, which
      * reports `success` false.
+     *
+     * A hold that is still under review counts as paid. CyberSource answers an authorization that
+     * Decision Manager held for review with `AUTHORIZED_PENDING_REVIEW`, which the driver maps to
+     * Authorized with `success` true: the funds are held, but the review may still reject the
+     * payment. Read the raw status to tell such a hold apart, for example with the CyberSource
+     * driver's `CybersourceTransactionStatus::isReviewOrIncomplete()`.
      */
     public function isPaid(): bool
     {

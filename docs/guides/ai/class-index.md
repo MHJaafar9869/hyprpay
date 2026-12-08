@@ -409,6 +409,7 @@ Every class, interface, enum, and trait in `hyprpay/payments`, grouped by namesp
 
 ## `Infrastructure\Http`
 
+- **`DuplicateAnswer`** _class_: Reads an answer that says the request duplicates one the server has already seen.
 - **`FakeHttpClient`** _class_ — In-memory test double implementing the {@see HttpClient} port.
 - **`LaravelHttpClient`** _class_ — Adapter that fulfils the {@see HttpClient} port using Laravel's HTTP client.
 - **`LoggingHttpClient`** _class_ — HttpClient decorator that logs request/response metadata via a PSR-3 logger.

@@ -8,6 +8,7 @@ use Hyprpay\Payments\Domain\Exception\GatewayRequestException;
 use Hyprpay\Payments\Domain\Result\FundsTransferResult;
 use Hyprpay\Payments\Domain\Result\PaymentResult;
 use Hyprpay\Payments\Domain\Result\RefundResult;
+use Hyprpay\Payments\Infrastructure\Http\DuplicateAnswer;
 use Hyprpay\Payments\Infrastructure\Http\TransportFailure;
 use Hyprpay\Payments\Infrastructure\Support\Value;
 use Throwable;
@@ -35,7 +36,12 @@ use Throwable;
  *    processed and every retry failed. A 500 that does carry a status is read from that status;
  *  - CyberSource answered with status `SERVER_ERROR`, or with the reason `SERVER_TIMEOUT`,
  *    `SERVICE_TIMEOUT` or `PROCESSOR_TIMEOUT`, in a 2xx or an error body. These say the request
- *    was received and something timed out or broke before a decision was returned.
+ *    was received and something timed out or broke before a decision was returned;
+ *  - CyberSource answered that the request duplicates one it has already seen: a 409, or a 400
+ *    whose reason is `DUPLICATE_REQUEST` ({@see DuplicateAnswer}). An earlier request under the
+ *    same idempotency key arrived, and its outcome is the one that counts. This answer does not
+ *    give it, whether the earlier request was an attempt the retrying transport made or an
+ *    earlier call whose answer was lost and which the merchant sent again under the same key.
  *
  * Pure and side-effect free.
  */
@@ -89,16 +95,19 @@ final class UnknownOutcome
     /**
      * Whether a failure thrown while sending the call leaves its outcome unknown.
      *
-     * A {@see GatewayRequestException} is read from its HTTP status and decoded body; any other
-     * throwable counts only when it is a transport failure that may have been sent. Everything
-     * else (a refusal, a programming error) is a real failure and is left to propagate.
+     * A {@see GatewayRequestException} is read from its HTTP status and decoded body, a duplicate
+     * answer included; any other throwable counts only when it is a transport failure that may
+     * have been sent. Everything else (a refusal, a programming error) is a real failure and is
+     * left to propagate.
      *
      * @param  Throwable  $exception  The failure the CyberSource client threw.
      */
     public static function inFailure(Throwable $exception): bool
     {
         return $exception instanceof GatewayRequestException
-            ? self::inErrorStatus($exception->status, $exception->response) || self::inResponse($exception->response)
+            ? self::inErrorStatus($exception->status, $exception->response)
+                || self::inResponse($exception->response)
+                || DuplicateAnswer::is($exception->status, $exception->response)
             : TransportFailure::is($exception) && ! TransportFailure::neverSent($exception);
     }
 

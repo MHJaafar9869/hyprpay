@@ -15,7 +15,10 @@ use Hyprpay\Payments\Domain\Command\IncrementAuthorizationRequest;
 use Hyprpay\Payments\Domain\Command\PullFundsRequest;
 use Hyprpay\Payments\Domain\Command\PushFundsRequest;
 use Hyprpay\Payments\Domain\Command\RefundRequest;
+use Hyprpay\Payments\Domain\Command\ReversalRequest;
 use Hyprpay\Payments\Domain\Command\StoredCredentialChargeRequest;
+use Hyprpay\Payments\Domain\Command\TimeoutVoidRequest;
+use Hyprpay\Payments\Domain\Command\VoidRequest;
 use Hyprpay\Payments\Domain\Command\WalletChargeRequest;
 use Hyprpay\Payments\Domain\Contract\HttpClient;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
@@ -126,6 +129,38 @@ function unknownOutcomeRefundAndTransferCalls(): array
 }
 
 /**
+ * Every CyberSource call that voids or reverses money and maps its answer to a PaymentResult.
+ *
+ * @return array<string, array{Closure(CybersourceUnifiedCheckoutGateway): PaymentResult}>
+ */
+function unknownOutcomeVoidCalls(): array
+{
+    return [
+        'void' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): PaymentResult => $gateway->void(new VoidRequest(transactionId: 'pay_1', idempotencyKey: 'vd-1'))],
+        'reverse authorization' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): PaymentResult => $gateway->reverseAuthorization(new ReversalRequest(transactionId: 'auth_1', money: Money::minor(2500, 'USD'), idempotencyKey: 'rv-1'))],
+        'void capture' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): PaymentResult => $gateway->voidCapture(new VoidRequest(transactionId: 'cap_1', idempotencyKey: 'vd-1'))],
+        'void credit' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): PaymentResult => $gateway->voidCredit(new VoidRequest(transactionId: 'cr_1', idempotencyKey: 'vd-1'))],
+        'void refund' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): PaymentResult => $gateway->voidRefund(new VoidRequest(transactionId: 'rf_1', idempotencyKey: 'vd-1'))],
+        'timeout void' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): PaymentResult => $gateway->timeoutVoid(new TimeoutVoidRequest(merchantTransactionId: 'mtid-1'))],
+        'timeout reversal' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): PaymentResult => $gateway->timeoutReversal(new TimeoutVoidRequest(merchantTransactionId: 'mtid-1'))],
+    ];
+}
+
+/**
+ * The answers that say the request duplicates one CyberSource has already seen, each as the client
+ * that gives it on the first attempt.
+ *
+ * @return array<string, array{Closure(): HttpClient}>
+ */
+function unknownOutcomeDuplicateAnswers(): array
+{
+    return [
+        'a 409' => [static fn (): HttpClient => (new FakeHttpClient)->queueBody('{}', 409)],
+        'a duplicate request' => [static fn (): HttpClient => (new FakeHttpClient)->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'DUPLICATE_REQUEST'], 400)],
+    ];
+}
+
+/**
  * The ways CyberSource can leave a call without an outcome, each as the client that produces it.
  *
  * @return array<string, array{Closure(): HttpClient}>
@@ -135,8 +170,11 @@ function unknownOutcomeAnswers(): array
     return [
         'a 504' => [static fn (): HttpClient => (new FakeHttpClient)->queueBody('<html>Gateway Timeout</html>', 504)],
         'a 500 with no CyberSource status' => [static fn (): HttpClient => (new FakeHttpClient)->queueBody('<html>Internal Server Error</html>', 500)],
+        'a 502 with no CyberSource status' => [static fn (): HttpClient => (new FakeHttpClient)->queueBody('', 502)],
+        'a server timeout' => [static fn (): HttpClient => (new FakeHttpClient)->queueJson(['status' => 'SERVER_ERROR', 'reason' => 'SERVER_TIMEOUT'], 502)],
         'a lost answer' => [static fn (): HttpClient => unknownOutcomeThrowingClient(unknownOutcomeReadTimeout())],
         'a processor timeout' => [static fn (): HttpClient => (new FakeHttpClient)->queueJson(['id' => '7000000000000000002', 'status' => 'DECLINED', 'errorInformation' => ['reason' => 'PROCESSOR_TIMEOUT']], 201)],
+        ...unknownOutcomeDuplicateAnswers(),
     ];
 }
 
@@ -193,6 +231,21 @@ it('does not read a processor timeout in a 2xx answer as a decline', function ()
         ->and($result->outcomeUnknown)->toBeTrue()
         ->and($result->transactionId)->toBe('7000000000000000001')
         ->and($result->code)->toBe('PROCESSOR_TIMEOUT');
+});
+
+it('keeps a capture answered pending with a processor timeout as an unknown outcome', function (): void {
+    $http = (new FakeHttpClient)->queueJson([
+        'id' => 'cap_1',
+        'status' => 'PENDING',
+        'errorInformation' => ['reason' => 'PROCESSOR_TIMEOUT'],
+    ], 201);
+
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->capture(new CaptureRequest(transactionId: 'auth_1', money: Money::minor(2500, 'USD')));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->success)->toBeFalse()
+        ->and($result->outcomeUnknown)->toBeTrue();
 });
 
 it('keeps a real decline and a rejected request as they were', function (): void {
@@ -352,6 +405,49 @@ it('holds a keyed charge as pending when a retry after a possibly processed atte
     'a lost answer then a 409' => [unknownOutcomeReadTimeout(), new HttpResponse(409, '{}')],
 ]);
 
+it('holds a keyed charge as pending when the retry after a 503 is answered as a duplicate', function (HttpResponse $duplicate): void {
+    $inner = unknownOutcomeSequence([new HttpResponse(503, '<html>Service Unavailable</html>'), $duplicate]);
+    $http = new RetryingHttpClient($inner, sleeper: static fn (int $microseconds): null => null);
+
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1'));
+
+    expect($inner->attempts)->toBe(2)
+        ->and($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->success)->toBeFalse()
+        ->and($result->outcomeUnknown)->toBeTrue();
+})->with([
+    'a duplicate request' => [new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"DUPLICATE_REQUEST"}')],
+    'a 409' => [new HttpResponse(409, '{}')],
+]);
+
+it('holds a money call answered as a duplicate on its first attempt as pending', function (Closure $call, Closure $client): void {
+    $result = $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $client()));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->success)->toBeFalse()
+        ->and($result->outcomeUnknown)->toBeTrue()
+        ->and($result->message)->toContain('may still have been processed');
+})->with(unknownOutcomeMoneyCalls())->with(unknownOutcomeDuplicateAnswers());
+
+it('holds a charge sent again under the same key after a lost answer as pending when it is answered as a duplicate', function (): void {
+    $inner = unknownOutcomeSequence([
+        unknownOutcomeReadTimeout(),
+        new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"DUPLICATE_REQUEST"}'),
+    ]);
+    $gateway = new CybersourceUnifiedCheckoutGateway(testCredentials(), $inner);
+    $request = new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1', idempotencyKey: 'pay-ORD-1');
+
+    $first = $gateway->charge($request);
+    $again = $gateway->charge($request);
+
+    expect($inner->attempts)->toBe(2)
+        ->and($first->outcomeUnknown)->toBeTrue()
+        ->and($again->status)->toBe(PaymentStatus::Pending)
+        ->and($again->outcomeUnknown)->toBeTrue()
+        ->and($again->code)->toBe('DUPLICATE_REQUEST');
+});
+
 it('still fails a keyed charge whose retry after a 504 is refused for another reason', function (): void {
     $inner = unknownOutcomeSequence([new HttpResponse(504, '<html>Gateway Timeout</html>'), new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"MISSING_FIELD"}')]);
     $http = new RetryingHttpClient($inner, sleeper: static fn (int $microseconds): null => null);
@@ -415,6 +511,43 @@ it('still fails a refund or funds transfer whose connection never opened', funct
     expect(fn (): mixed => $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $http)))
         ->toThrow(ConnectionException::class);
 })->with(unknownOutcomeRefundAndTransferCalls());
+
+it('holds a void or reversal CyberSource gave no outcome for as pending', function (Closure $call, Closure $client): void {
+    $result = $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $client()));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->success)->toBeFalse()
+        ->and($result->outcomeUnknown)->toBeTrue()
+        ->and($result->message)->toContain('may still have been processed');
+})->with(unknownOutcomeVoidCalls())->with(unknownOutcomeAnswers());
+
+it('still fails a void or reversal whose connection never opened', function (Closure $call): void {
+    $http = unknownOutcomeThrowingClient(unknownOutcomeConnectionRefused());
+
+    expect(fn (): PaymentResult => $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $http)))
+        ->toThrow(ConnectionException::class);
+})->with(unknownOutcomeVoidCalls());
+
+it('still fails a void or reversal CyberSource refused', function (Closure $call): void {
+    $http = (new FakeHttpClient)->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'INVALID_DATA'], 400);
+
+    expect(fn (): PaymentResult => $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $http)))
+        ->toThrow(GatewayRequestException::class);
+})->with(unknownOutcomeVoidCalls());
+
+it('keeps a void or reversal CyberSource answered as it was', function (Closure $call, string $status, PaymentStatus $expected): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'tx_9', 'status' => $status], 201);
+
+    $result = $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $http));
+
+    expect($result->status)->toBe($expected)
+        ->and($result->outcomeUnknown)->toBeFalse()
+        ->and($result->transactionId)->toBe('tx_9');
+})->with([
+    'a void' => [unknownOutcomeVoidCalls()['void'][0], 'VOIDED', PaymentStatus::Voided],
+    'a reversal' => [unknownOutcomeVoidCalls()['reverse authorization'][0], 'REVERSED', PaymentStatus::Reversed],
+    'a declined void' => [unknownOutcomeVoidCalls()['void'][0], 'DECLINED', PaymentStatus::Declined],
+]);
 
 it('keeps the ids CyberSource sent on a funds transfer with no outcome', function (): void {
     $http = (new FakeHttpClient)->queueJson([

@@ -367,17 +367,24 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * Captures a previously authorized payment identified by the request's
      * transaction id, returning the mapped PaymentResult.
      *
+     * CyberSource answers a capture it accepted with `PENDING`: the capture was submitted for
+     * settlement. That answer comes back Captured with `success` true ({@see toCaptureResult()}).
+     *
      * A capture whose outcome CyberSource did not give comes back pending with
-     * `outcomeUnknown` set rather than failed (see {@see settle()}).
+     * `outcomeUnknown` set rather than failed (see {@see settleWith()}).
      */
     public function capture(CaptureRequest $request): PaymentResult
     {
-        return $this->settle(fn (): array => $this->client->post(
-            CybersourceEndpoint::Captures->path($request->transactionId),
-            CapturePayload::build($request),
-            'capture',
-            $request->idempotencyKey,
-        ), 'capture');
+        return $this->settleWith(
+            fn (): array => $this->client->post(
+                CybersourceEndpoint::Captures->path($request->transactionId),
+                CapturePayload::build($request),
+                'capture',
+                $request->idempotencyKey,
+            ),
+            $this->toCaptureResult(...),
+            fn (array $response): PaymentResult => $this->unknownOutcomeResult('capture', $response),
+        );
     }
 
     /**
@@ -403,16 +410,20 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     /**
      * Voids an uncaptured payment, mapping the response with a Voided success
      * fallback when CyberSource returns no recognized status.
+     *
+     * A void whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
+     * set rather than failed (see {@see settle()}).
      */
     public function void(VoidRequest $request): PaymentResult
     {
-        return $this->toPaymentResult(
-            $this->client->post(
+        return $this->settle(
+            fn (): array => $this->client->post(
                 CybersourceEndpoint::Voids->path($request->transactionId),
                 VoidPayload::build($request),
                 'void',
                 $request->idempotencyKey,
             ),
+            'void',
             PaymentStatus::Voided,
         );
     }
@@ -420,16 +431,20 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     /**
      * Reverses an authorization to release the hold, mapping the response with a
      * Reversed success fallback when CyberSource returns no recognized status.
+     *
+     * A reversal whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
+     * set rather than failed (see {@see settle()}).
      */
     public function reverseAuthorization(ReversalRequest $request): PaymentResult
     {
-        return $this->toPaymentResult(
-            $this->client->post(
+        return $this->settle(
+            fn (): array => $this->client->post(
                 CybersourceEndpoint::Reversals->path($request->transactionId),
                 ReversalPayload::build($request),
                 'reverse authorization',
                 $request->idempotencyKey,
             ),
+            'reverse authorization',
             PaymentStatus::Reversed,
         );
     }
@@ -509,17 +524,21 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * {@see void()} addresses a payment; this addresses a capture requested independently of its
      * authorization, which that call cannot reach.
      *
+     * A void whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
+     * set rather than failed (see {@see settle()}).
+     *
      * @param  VoidRequest  $request  Void inputs whose `transactionId` is the **capture** id.
      */
     public function voidCapture(VoidRequest $request): PaymentResult
     {
-        return $this->toPaymentResult(
-            $this->client->post(
+        return $this->settle(
+            fn (): array => $this->client->post(
                 CybersourceEndpoint::CaptureVoids->path($request->transactionId),
                 VoidPayload::build($request),
                 'void capture',
                 $request->idempotencyKey,
             ),
+            'void capture',
             PaymentStatus::Voided,
         );
     }
@@ -528,17 +547,21 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * Cancels a standalone credit before it settles — the way to undo a credit sent in error,
      * since a credit has no payment to reverse against.
      *
+     * A void whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
+     * set rather than failed (see {@see settle()}).
+     *
      * @param  VoidRequest  $request  Void inputs whose `transactionId` is the **credit** id.
      */
     public function voidCredit(VoidRequest $request): PaymentResult
     {
-        return $this->toPaymentResult(
-            $this->client->post(
+        return $this->settle(
+            fn (): array => $this->client->post(
                 CybersourceEndpoint::CreditVoids->path($request->transactionId),
                 VoidPayload::build($request),
                 'void credit',
                 $request->idempotencyKey,
             ),
+            'void credit',
             PaymentStatus::Voided,
         );
     }
@@ -546,17 +569,21 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     /**
      * Cancels a refund before it settles, so an over-refund caught in time costs nothing.
      *
+     * A void whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
+     * set rather than failed (see {@see settle()}).
+     *
      * @param  VoidRequest  $request  Void inputs whose `transactionId` is the **refund** id.
      */
     public function voidRefund(VoidRequest $request): PaymentResult
     {
-        return $this->toPaymentResult(
-            $this->client->post(
+        return $this->settle(
+            fn (): array => $this->client->post(
                 CybersourceEndpoint::RefundVoids->path($request->transactionId),
                 VoidPayload::build($request),
                 'void refund',
                 $request->idempotencyKey,
             ),
+            'void refund',
             PaymentStatus::Voided,
         );
     }
@@ -573,16 +600,20 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * Complements, rather than replaces, reconciling by reference:
      * {@see findSuccessfulTransactionByReference()} tells you *whether* a lost request settled and
      * is eventually consistent; this *undoes* it, and acts immediately.
+     *
+     * A timeout void whose own outcome CyberSource did not give comes back pending with
+     * `outcomeUnknown` set rather than failed (see {@see settle()}).
      */
     public function timeoutVoid(TimeoutVoidRequest $request): PaymentResult
     {
-        return $this->toPaymentResult(
-            $this->client->post(
+        return $this->settle(
+            fn (): array => $this->client->post(
                 CybersourceEndpoint::TimeoutVoids->path(),
                 TimeoutVoidPayload::build($request),
                 'timeout void',
                 $request->idempotencyKey ?? $request->merchantTransactionId,
             ),
+            'timeout void',
             PaymentStatus::Voided,
         );
     }
@@ -593,16 +624,20 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * The authorization-side counterpart of {@see timeoutVoid()}, and subject to the same
      * precondition: the original request must have carried a merchant transaction id. Without this,
      * a timed-out authorization strands a hold on the cardholder's card until the issuer expires it.
+     *
+     * A timeout reversal whose own outcome CyberSource did not give comes back pending with
+     * `outcomeUnknown` set rather than failed (see {@see settle()}).
      */
     public function timeoutReversal(TimeoutVoidRequest $request): PaymentResult
     {
-        return $this->toPaymentResult(
-            $this->client->post(
+        return $this->settle(
+            fn (): array => $this->client->post(
                 CybersourceEndpoint::TimeoutReversals->path(),
                 TimeoutVoidPayload::build($request),
                 'timeout reversal',
                 $request->idempotencyKey ?? $request->merchantTransactionId,
             ),
+            'timeout reversal',
             PaymentStatus::Reversed,
         );
     }
@@ -2200,6 +2235,33 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             message: $this->message($response),
             raw: $response,
         );
+    }
+
+    /**
+     * Maps a CyberSource capture JSON response into a PaymentResult DTO.
+     *
+     * CyberSource answers a capture it accepted with `PENDING`: the capture was submitted for
+     * settlement, and the settlement batch that follows is not something the merchant waits on.
+     * That answer reads as {@see PaymentStatus::Captured} with `success` true, so the capture
+     * alone marks an order paid. Any other answer is mapped by {@see toPaymentResult()}. A capture
+     * with no known outcome never reaches this mapper: {@see settleWith()} holds it as pending.
+     *
+     * @param  array<string, mixed>  $response  Decoded CyberSource capture response body.
+     */
+    private function toCaptureResult(array $response): PaymentResult
+    {
+        $result = $this->toPaymentResult($response);
+
+        return $this->statusString($response) === CybersourceTransactionStatus::Pending->value
+            ? new PaymentResult(
+                success: true,
+                status: PaymentStatus::Captured,
+                transactionId: $result->transactionId,
+                code: $result->code,
+                message: $result->message,
+                raw: $result->raw,
+            )
+            : $result;
     }
 
     /**

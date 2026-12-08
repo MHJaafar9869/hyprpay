@@ -529,13 +529,17 @@ capture-context body is identical, only the URL changes.
 
 ## Idempotency
 
-Retries are safe. Every write is idempotent through two guarantees:
+A retry is safe when the gateway can tell it is a repeat. Two things make that possible:
 
 1. **Deterministic request bodies** — the SDK never injects `uniqid()`, `time()`, or
    `rand()`, so the same inputs always produce a byte-for-byte identical request.
-2. **An idempotency key on every write** — `charge`, `capture`, `refund`, `void`,
+2. **An idempotency key where the gateway takes one**: `charge`, `capture`, `refund`, `void`,
    `reverseAuthorization`, `chargeStoredCredential`, and `chargeWallet` carry an
-   `idempotencyKey`, sent to the gateway's native deduplication mechanism:
+   `idempotencyKey`, sent to the gateway's native deduplication mechanism listed below.
+   A gateway that is not listed has no such mechanism. Tamara's capture and refund, for
+   example, carry no key, so a retry of them is not deduplicated. CyberSource money calls
+   that end up with no key at all are sent once and never retried (see the retry section
+   of the gateways guide).
 
 | Gateway | Mechanism |
 | --- | --- |
