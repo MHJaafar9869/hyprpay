@@ -204,11 +204,15 @@ if ($enroll->requiresChallenge()) {
     // $validated->consumerAuthenticationInformation carries the CAVV/ECI for the charge.
 }
 
+// The proof is the enrolment result only when it was frictionless. After a challenge it is the
+// validation result: an enrolment that asked for a challenge proves nothing yet.
+$proof = $enroll->requiresChallenge() ? $validated : $enroll;
+
 $result = $cybersource->charge(new ChargeRequest(
     transientToken: $tokenFromWidget,
     money: Money::minor(10000, 'EGP'),
     orderReference: 'ORDER-123',
-    payerAuthResult: $validated ?? $enroll, // the result this server got back, never browser input
+    payerAuthResult: $proof, // the result this server got back, never browser input
 ));
 ```
 
@@ -217,8 +221,11 @@ $result = $cybersource->charge(new ChargeRequest(
 records a SHA-256 fingerprint of the transient token it was obtained for, and `charge` throws a
 `PaymentVerificationException`, before any call to CyberSource, when the charge's token is a
 different one. A pass earned by one card can then never be spent on another, nor on a copy of the
-token with edited claims. The `consumerAuthenticationInformation` sent with the charge is built
-from that result alone. Keep the result server-side between the steps (in the session, for
+token with edited claims. `charge` also throws, before any call, when the result does not prove the
+payer was authenticated: its `success` is `false` (the authentication failed, or its ECI was only
+attempted or not authenticated, see **ECI enforcement** below), or it `requiresChallenge()` (an
+enrolment that asked for a challenge, which only the following `validatePayerAuth` can prove). The
+`consumerAuthenticationInformation` sent with the charge is built from that result alone. Keep the result server-side between the steps (in the session, for
 example), and send `transientToken` on `validatePayerAuth` too: a result validated without it
 records no token and is refused as proof. The raw `ChargeRequest::$consumerAuthentication` array
 still works and is forwarded as given, so it is the unverified path: never fill it from anything

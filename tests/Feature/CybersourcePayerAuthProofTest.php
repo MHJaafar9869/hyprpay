@@ -126,3 +126,36 @@ it('still forwards the raw consumer-authentication array when no result is given
 
     expect($body['consumerAuthenticationInformation'])->toBe(['cavv' => 'caller-cavv', 'eciRaw' => '05']);
 });
+
+it('refuses a 3-D Secure result that does not prove the payer was authenticated, before any call', function (array $answer): void {
+    $http = (new FakeHttpClient)->queueJson($answer, 201);
+    $gateway = new CybersourceUnifiedCheckoutGateway(testCredentials(), $http);
+    $result = $gateway->enrollPayerAuth(new PayerAuthEnrollRequest(transientToken: 'token-a', money: Money::minor(2599, 'USD')));
+
+    expect(fn (): PaymentResult => $gateway->charge(new ChargeRequest(
+        transientToken: 'token-a',
+        money: Money::minor(2599, 'USD'),
+        payerAuthResult: $result,
+    )))->toThrow(PaymentVerificationException::class, 'does not prove the payer was authenticated');
+
+    expect($http->requestCount())->toBe(1);
+})->with([
+    'a challenge still pending' => [[
+        'status' => 'PENDING_AUTHENTICATION',
+        'consumerAuthenticationInformation' => [
+            'stepUpUrl' => 'https://acs.test/challenge',
+            'accessToken' => 'acs-access-token',
+            'veresEnrolled' => 'Y',
+            'authenticationTransactionId' => 'auth-2',
+            'specificationVersion' => '2.2.0',
+        ],
+    ]],
+    'a failed authentication' => [[
+        'status' => 'AUTHENTICATION_FAILED',
+        'consumerAuthenticationInformation' => ['eciRaw' => '07', 'paresStatus' => 'N', 'authenticationTransactionId' => 'auth-3'],
+    ]],
+    'an attempted authentication (ECI 06)' => [[
+        'status' => 'AUTHENTICATION_SUCCESSFUL',
+        'consumerAuthenticationInformation' => ['cavv' => 'attempt-cavv', 'eciRaw' => '06', 'paresStatus' => 'A'],
+    ]],
+]);

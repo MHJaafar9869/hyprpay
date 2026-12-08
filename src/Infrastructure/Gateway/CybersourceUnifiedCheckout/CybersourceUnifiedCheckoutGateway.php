@@ -301,14 +301,14 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * `outcomeUnknown` set rather than failed (see {@see settle()}).
      *
      * A charge offering a {@see PayerAuthResult} as its 3-D Secure proof is refused before any
-     * HTTP call unless the result was obtained for the charge's own transient token
-     * (see {@see assertPayerAuthResultIsForToken()}).
+     * HTTP call unless the result was obtained for the charge's own transient token and proves
+     * the payer was authenticated (see {@see assertPayerAuthResultIsProof()}).
      *
-     * @throws PaymentVerificationException When the 3-D Secure result was obtained for another token.
+     * @throws PaymentVerificationException When the 3-D Secure result was obtained for another token, or does not prove authentication.
      */
     public function charge(ChargeRequest $request): PaymentResult
     {
-        $this->assertPayerAuthResultIsForToken($request);
+        $this->assertPayerAuthResultIsProof($request);
 
         return $this->settle(fn (): array => $this->client->post(
             CybersourceEndpoint::Payments->path(),
@@ -319,20 +319,37 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     }
 
     /**
-     * Refuses a charge whose 3-D Secure result was not obtained for its transient token.
+     * Refuses a charge whose 3-D Secure result is not proof of authentication for its transient token.
      *
      * The result names the token it was obtained for by fingerprint. Without this check a pass
      * earned by one card, or by a copy of the token with edited claims (CyberSource reads only its
      * `jti` at enrolment), could be presented as the proof for a charge on another card. A result
      * that records no token (a validation sent without one) matches nothing and is refused too.
+     *
+     * A result obtained for the right token must also prove the payer was authenticated: it must
+     * have succeeded (an authentication that failed, or whose ECI was only attempted or not
+     * authenticated, did not) and must not still wait on a challenge (an enrolment that asked for
+     * one proves nothing until it is validated). Otherwise its fields would be sent as if the
+     * payer had been authenticated.
+     *
      * A charge with no result, using the raw `consumerAuthentication` array, is not checked.
      *
-     * @throws PaymentVerificationException When the result was not obtained for the charge's token.
+     * @throws PaymentVerificationException When the result was not obtained for the charge's token, or does not prove authentication.
      */
-    private function assertPayerAuthResultIsForToken(ChargeRequest $request): void
+    private function assertPayerAuthResultIsProof(ChargeRequest $request): void
     {
-        if ($request->payerAuthResult instanceof PayerAuthResult && ! $request->payerAuthResult->isFor($request->transientToken)) {
+        $result = $request->payerAuthResult;
+
+        if (! $result instanceof PayerAuthResult) {
+            return;
+        }
+
+        if (! $result->isFor($request->transientToken)) {
             throw PaymentVerificationException::payerAuthTokenMismatch();
+        }
+
+        if (! $result->success || $result->requiresChallenge()) {
+            throw PaymentVerificationException::payerAuthNotAuthenticated();
         }
     }
 

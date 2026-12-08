@@ -56,7 +56,7 @@ Method:
 | `$dcc` | `?DccQuote` | `null` | DCC quote to bill the cardholder in their currency; set `money` to the quote's converted amount |
 | `$useRawFingerprintSessionId` | `bool` | `false` | When true, CyberSource uses the fingerprint session id exactly as sent (no merchant-prefixed lookup) |
 | `$installment` | `?Installment` | `null` | Issuer-funded installment plan to split the charge across (maps to `processingInformation.installment`) |
-| `$payerAuthResult` | `?PayerAuthResult` | `null` | Verified 3DS proof: the result this server got from `enrollPayerAuth`/`validatePayerAuth` for the same transient token. The charge throws `PaymentVerificationException` before any HTTP call when the token does not match, and the 3DS fields are built from this result alone |
+| `$payerAuthResult` | `?PayerAuthResult` | `null` | Verified 3DS proof: the result this server got from `enrollPayerAuth`/`validatePayerAuth` for the same transient token. The charge throws `PaymentVerificationException` before any HTTP call when the token does not match, or when the result is not proof (`success` false, or `requiresChallenge()`), and the 3DS fields are built from this result alone |
 
 ### StoredCredentialChargeRequest
 `Hyprpay\Payments\Domain\Command\StoredCredentialChargeRequest` — charges a previously vaulted instrument (stored credential) for merchant- or customer-initiated transactions.

@@ -17,8 +17,8 @@ use Hyprpay\Payments\Domain\Result\PayerAuthResult;
  * mismatch — surfaces as this exception so the result is rejected rather than trusted.
  *
  * Also raised, before any call to the gateway, when a charge offers a 3-D Secure
- * {@see PayerAuthResult} that was not obtained for its own transient token
- * (see {@see ChargeRequest::$payerAuthResult}).
+ * {@see PayerAuthResult} that was not obtained for its own transient token, or that does not
+ * prove the payer was authenticated (see {@see ChargeRequest::$payerAuthResult}).
  */
 final class PaymentVerificationException extends GatewayException
 {
@@ -31,6 +31,19 @@ final class PaymentVerificationException extends GatewayException
     public static function payerAuthTokenMismatch(): self
     {
         return new self('The 3-D Secure result was not obtained for the transient token being charged.');
+    }
+
+    /**
+     * Build the exception for a 3-D Secure result that does not prove the payer was authenticated.
+     *
+     * Covers a result whose authentication failed, one whose ECI was only attempted or not
+     * authenticated (both leave {@see PayerAuthResult::$success} false), and an enrolment result
+     * that still waits on a challenge ({@see PayerAuthResult::requiresChallenge()}): only the
+     * validation that follows the challenge can prove it.
+     */
+    public static function payerAuthNotAuthenticated(): self
+    {
+        return new self('The 3-D Secure result does not prove the payer was authenticated: the authentication failed, was not fully authenticated, or still waits on a challenge.');
     }
 
     /**
