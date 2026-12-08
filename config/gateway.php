@@ -319,5 +319,21 @@ return [
                 'instalments' => env('TAMARA_INSTALMENTS'),
             ],
         ],
+
+        'geidea' => [
+            'test_mode' => (bool) env('GEIDEA_TEST_MODE', true),
+            'merchant_id' => env('GEIDEA_PUBLIC_KEY'),
+            'shared_secret' => env('GEIDEA_API_PASSWORD'),
+            'webhook_secret' => env('GEIDEA_CALLBACK_SECRET'),
+
+            'country' => env('GEIDEA_COUNTRY', 'EG'),
+            'locale' => env('GEIDEA_LOCALE', 'en_US'),
+            'currency' => env('GEIDEA_CURRENCY', 'EGP'),
+
+            'extra' => [
+                'region' => env('GEIDEA_REGION', 'egypt'),
+                'callback_url' => env('GEIDEA_CALLBACK_URL'),
+            ],
+        ],
     ],
 ];
