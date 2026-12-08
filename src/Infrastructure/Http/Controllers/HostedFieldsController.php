@@ -246,9 +246,23 @@ final readonly class HostedFieldsController
         } catch (LogicException $logicException) {
             throw $logicException;
         } catch (Throwable $throwable) {
-            $this->logger?->error('gateway.hosted_fields.gateway_error', ['exception' => $throwable]);
+            $this->logGatewayError($throwable);
 
             return HostedFieldsResponse::error(HostedFieldsError::GatewayError);
+        }
+    }
+
+    /**
+     * Log a gateway error on a hosted fields step, ignoring a logger that throws.
+     *
+     * The page must still get its `gateway_error` answer with its CORS header; a failing logger
+     * would otherwise turn it into a bare 500 the page cannot read.
+     */
+    private function logGatewayError(Throwable $throwable): void
+    {
+        try {
+            $this->logger?->error('gateway.hosted_fields.gateway_error', ['exception' => $throwable]);
+        } catch (Throwable) {
         }
     }
 }

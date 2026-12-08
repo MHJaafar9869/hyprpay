@@ -13,6 +13,7 @@ use Hyprpay\Payments\Domain\Result\RefundResult;
 use Hyprpay\Payments\Domain\Result\WebhookEvent;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Events\LoggingPaymentEventListener;
+use Hyprpay\Payments\Tests\Support\FailingLogger;
 
 it('logs a redaction-safe audit line at info level for a capture', function (): void {
     $logger = new RecordingLogger;
@@ -107,4 +108,19 @@ it('logs a hosted fields charge with its order, session, amount and outcome', fu
         'status' => 'pending',
         'success' => false,
     ]);
+});
+
+it('ignores a logger that throws, so a payment the gateway took is not turned into an exception', function (): void {
+    $handled = false;
+
+    (new LoggingPaymentEventListener(new FailingLogger))->handle(new PaymentCaptured(
+        GatewayName::PayPal,
+        'AUTH-1',
+        'ORD-1',
+        Money::minor(10000, 'USD'),
+        new PaymentResult(true, PaymentStatus::Captured, 'CAP-1'),
+    ));
+    $handled = true;
+
+    expect($handled)->toBeTrue();
 });

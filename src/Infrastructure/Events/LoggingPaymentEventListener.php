@@ -20,6 +20,7 @@ use Hyprpay\Payments\Domain\Event\WebhookReceived;
 use Hyprpay\Payments\Domain\Result\PaymentResult;
 use Hyprpay\Payments\Infrastructure\Http\LoggingHttpClient;
 use Psr\Log\LoggerInterface;
+use Throwable;
 
 /**
  * Listener that writes a redaction-safe audit line for every payment event via PSR-3.
@@ -39,14 +40,22 @@ final readonly class LoggingPaymentEventListener
 
     /**
      * Handle any payment event by logging its safe metadata.
+     *
+     * A logger that throws (an unwritable log file, a full disk) is ignored. Events are dispatched
+     * after the gateway answered and before the call returns, so a failure here would otherwise
+     * replace a payment the gateway already took with an exception, and stop the listeners after
+     * this one from recording it.
      */
     public function handle(PaymentEvent $event): void
     {
-        $this->logger->info('gateway.payment.event', [
-            'event' => class_basename($event),
-            'gateway' => $event->gateway()->value,
-            ...$this->context($event),
-        ]);
+        try {
+            $this->logger->info('gateway.payment.event', [
+                'event' => class_basename($event),
+                'gateway' => $event->gateway()->value,
+                ...$this->context($event),
+            ]);
+        } catch (Throwable) {
+        }
     }
 
     /**

@@ -13,9 +13,11 @@ use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\GatewayServiceProvider;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
+use Hyprpay\Payments\Infrastructure\Http\Controllers\HostedFieldsController;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\Middleware\AuthenticateHostedFieldsSession;
 use Hyprpay\Payments\Tests\Support\ArrayConfig;
+use Hyprpay\Payments\Tests\Support\FailingLogger;
 use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\Repository;
 use Illuminate\Container\Container;
@@ -538,3 +540,32 @@ it('refuses a malformed body with invalid_request and names the field', function
     'a non-object bill_to' => [['transient_token' => 'card', 'bill_to' => 'Main St'], 'bill_to'],
     'a non-integer screen width' => [['transient_token' => 'card', 'device' => ['screen_width' => '1280']], 'device.screen_width'],
 ]);
+
+it('still answers gateway_error with its CORS header when the logger throws', function (): void {
+    $answers = new FakeHttpClient;
+    $http = new class($answers) implements HttpClient
+    {
+        public function __construct(private readonly FakeHttpClient $answers) {}
+
+        /**
+         * Answer from the queue, except that the enrollment call cannot connect.
+         */
+        public function send(HttpRequest $request): HttpResponse
+        {
+            if (str_contains($request->url, '/risk/v1/authentications')) {
+                throw new ConnectionException('cURL error 28: Operation timed out');
+            }
+
+            return $this->answers->send($request);
+        }
+    };
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    Container::getInstance()->instance(HostedFieldsController::class, new HostedFieldsController($checkout, new FailingLogger));
+    $token = startHostedFieldsSession($checkout, $answers);
+
+    $response = callHostedFields($router, 'POST', '/payer-auth/enroll', ['transient_token' => fakeJwt(['jti' => 'card-1'])], ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"]);
+
+    expect($response->getStatusCode())->toBe(502)
+        ->and(hostedFieldsJson($response)['code'])->toBe('gateway_error')
+        ->and($response->headers->get('Access-Control-Allow-Origin'))->toBe('https://shop.example.com');
+});
