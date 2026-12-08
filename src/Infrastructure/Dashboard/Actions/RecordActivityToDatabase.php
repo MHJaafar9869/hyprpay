@@ -41,6 +41,12 @@ use Throwable;
  * behind it (one authorized on a hosted checkout page, say) still records its own payment and marks
  * its order paid.
  *
+ * A record that repeats a charge outcome the store already holds
+ * ({@see PaymentActivityRecord::repeats()}) is not recorded again: no second attempt row, no
+ * second payment, and no change to its invoice. The hosted fields checkout dispatches a charge
+ * event again while another listener keeps failing on it, and that must not count the charge
+ * twice. The lookup runs in the same transaction as the write.
+ *
  * Best-effort: any database failure (a missing table, a dropped connection) is swallowed so
  * that capturing activity can never break the payment flow that produced it.
  */
@@ -61,6 +67,10 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
     {
         try {
             $this->connection()->transaction(function (ConnectionInterface $db) use ($record): void {
+                if ($this->alreadyRecorded($db, $record)) {
+                    return;
+                }
+
                 $now = Carbon::now();
                 $paid = $record->isPaid();
                 $existing = $this->findInvoice($db, $record);
@@ -79,6 +89,29 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
             });
         } catch (Throwable) {
         }
+    }
+
+    /**
+     * Whether the store already holds the charge outcome this record announces, so recording it again would count it twice.
+     *
+     * Looks for an attempt row with the fields {@see PaymentActivityRecord::repeats()} compares:
+     * the same gateway, operation, status, transaction id and reference. Only a record that
+     * {@see PaymentActivityRecord::identifiesCharge()} is looked up; any other record is always
+     * appended.
+     */
+    private function alreadyRecorded(ConnectionInterface $db, PaymentActivityRecord $record): bool
+    {
+        if (! $record->identifiesCharge()) {
+            return false;
+        }
+
+        return $db->table($this->table('payment_attempts'))
+            ->where('gateway', $record->gateway->value)
+            ->where('operation', $record->operation)
+            ->where('status', $record->status?->value)
+            ->where('transaction_id', $record->transactionId)
+            ->where('reference', $record->reference)
+            ->exists();
     }
 
     /**

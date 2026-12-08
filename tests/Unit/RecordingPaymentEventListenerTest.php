@@ -55,6 +55,22 @@ it('records a charge with its outcome and amount', function (): void {
         ->and($record->currency)->toBe('USD');
 });
 
+it('records a charge with the merchant transaction id it was sent with as its reference', function (): void {
+    $activity = new InMemoryPaymentActivity;
+
+    (new RecordingPaymentEventListener($activity))->handle(new PaymentCharged(
+        GatewayName::CybersourceUnifiedCheckout,
+        'ORD-1',
+        Money::minor(2599, 'USD'),
+        new PaymentResult(false, PaymentStatus::Pending, outcomeUnknown: true),
+        'session-1',
+    ));
+
+    expect($activity->records[0]->reference)->toBe('session-1')
+        ->and($activity->records[0]->transactionId)->toBeNull()
+        ->and($activity->records[0]->identifiesCharge())->toBeTrue();
+});
+
 it('records a refund with the refund id as the transaction and the captured id as reference', function (): void {
     $activity = new InMemoryPaymentActivity;
 

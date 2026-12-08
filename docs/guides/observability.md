@@ -59,7 +59,7 @@ The events and the payload each carries:
 | Event | Payload (besides `gateway()`) |
 | --- | --- |
 | `CheckoutSessionCreated` | `orderReference`, `money`, `session` |
-| `PaymentCharged` | `orderReference`, `money`, `result` |
+| `PaymentCharged` | `orderReference`, `money`, `result`, `merchantTransactionId` |
 | `PaymentCaptured` | `transactionId`, `orderReference`, `money`, `result` |
 | `PaymentRefunded` | `transactionId`, `orderReference`, `money`, `result` |
 | `PaymentVoided` | `transactionId`, `orderReference`, `result` |

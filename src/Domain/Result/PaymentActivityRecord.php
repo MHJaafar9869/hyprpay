@@ -6,6 +6,8 @@ namespace Hyprpay\Payments\Domain\Result;
 
 use Hyprpay\Payments\Domain\Enum\GatewayName;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
+use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
+use Hyprpay\Payments\Domain\Event\PaymentCharged;
 use Hyprpay\Payments\Domain\Http\ApiResponse;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 
@@ -26,13 +28,18 @@ use Hyprpay\Payments\Domain\ValueObject\Money;
 final readonly class PaymentActivityRecord
 {
     /**
+     * The operations whose events announce a charge, and may announce the same charge more than once.
+     */
+    private const CHARGE_OPERATIONS = ['PaymentCharged', 'HostedFieldsCharged'];
+
+    /**
      * @param  string  $operation  The lifecycle operation, e.g. "PaymentCharged" (the event's short class name).
      * @param  GatewayName  $gateway  The gateway that produced the activity.
      * @param  PaymentStatus|null  $status  Normalised outcome status, when the operation reports one.
      * @param  bool|null  $success  Whether the operation succeeded, when known.
      * @param  string|null  $orderReference  Merchant order reference for correlation.
      * @param  string|null  $transactionId  Primary resulting identifier (transaction, refund, or vault id).
-     * @param  string|null  $reference  Secondary correlation id (the authorization, instrument, customer, wallet, or event type).
+     * @param  string|null  $reference  Secondary correlation id (the authorization, instrument, customer, wallet, event type, or a charge's merchant transaction id).
      * @param  int|null  $amountMinor  Amount in minor units, when the operation carries one.
      * @param  string|null  $currency  ISO 4217 currency code for the amount, when present.
      * @param  int|null  $scale  Decimal scale of the amount, used to render it exactly.
@@ -137,6 +144,46 @@ final readonly class PaymentActivityRecord
     {
         return $this->success === true
             && in_array($this->status, [PaymentStatus::Authorized, PaymentStatus::Captured], true);
+    }
+
+    /**
+     * Whether this record announces the same charge outcome as one already stored, so storing it would count the charge twice.
+     *
+     * An event announcing a charge can reach the recorder more than once for the same charge:
+     * the hosted fields checkout dispatches {@see PaymentCharged} or {@see HostedFieldsCharged}
+     * again on a later pay call while another listener keeps failing on it. Two records repeat each other when both announce a charge
+     * ({@see identifiesCharge()}) with the same operation, gateway and status, and the same
+     * transaction id and reference (for a charge, the reference is the merchant transaction id it
+     * was sent with, which for a hosted fields charge is its session id).
+     *
+     * Two records of any other operation never repeat each other here: two captures, refunds or
+     * webhooks with the same ids can be two real events. Nor does a charge record that names
+     * neither a transaction id nor a reference, which cannot be told apart from another charge on
+     * its order. Blank ids compare as absent, so a record still matches itself after a round trip
+     * through {@see toArray()} and {@see fromArray()}.
+     *
+     * @param  self  $stored  A record the store already holds.
+     */
+    public function repeats(self $stored): bool
+    {
+        return $this->identifiesCharge()
+            && $stored->operation === $this->operation
+            && $stored->gateway === $this->gateway
+            && $stored->status === $this->status
+            && self::str($stored->transactionId) === self::str($this->transactionId)
+            && self::str($stored->reference) === self::str($this->reference);
+    }
+
+    /**
+     * Whether this record announces a charge and names it, so a store can tell a repeat of it apart from another charge.
+     *
+     * It does when its operation is {@see PaymentCharged} or {@see HostedFieldsCharged} and it
+     * carries a transaction id or a reference ({@see repeats()}).
+     */
+    public function identifiesCharge(): bool
+    {
+        return in_array($this->operation, self::CHARGE_OPERATIONS, true)
+            && (filled($this->transactionId) || filled($this->reference));
     }
 
     /**

@@ -598,7 +598,7 @@ final readonly class HostedFieldsCheckout
     private function chargeEvent(string $event, HostedFieldsSession $session, PaymentResult $result, bool $answered): ?PaymentEvent
     {
         return match ($event) {
-            PaymentCharged::class => new PaymentCharged($session->gateway, $session->reference, $session->money, $result),
+            PaymentCharged::class => new PaymentCharged($session->gateway, $session->reference, $session->money, $result, $session->id),
             HostedFieldsCharged::class => new HostedFieldsCharged($session->gateway, $session->id, $session->reference, $session->money, $result, $answered),
             default => null,
         };

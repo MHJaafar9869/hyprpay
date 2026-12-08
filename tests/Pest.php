@@ -3,13 +3,24 @@
 declare(strict_types=1);
 
 use Firebase\JWT\JWT;
+use Hyprpay\Payments\Application\PaymentGatewayFactory;
 use Hyprpay\Payments\Domain\Contract\CredentialResolver;
+use Hyprpay\Payments\Domain\Contract\HttpClient;
+use Hyprpay\Payments\Domain\Contract\RecordsPaymentActivity;
 use Hyprpay\Payments\Domain\Enum\GatewayName;
 use Hyprpay\Payments\Domain\Enum\HostedFieldsError;
+use Hyprpay\Payments\Domain\Event\PaymentEvent;
 use Hyprpay\Payments\Domain\Exception\HostedFieldsException;
 use Hyprpay\Payments\Domain\ValueObject\GatewayCredentials;
 use Hyprpay\Payments\Domain\ValueObject\HostedFieldsSession;
 use Hyprpay\Payments\Domain\ValueObject\Money;
+use Hyprpay\Payments\Infrastructure\Events\LaravelEventDispatcher;
+use Hyprpay\Payments\Infrastructure\Events\RecordingPaymentEventListener;
+use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
+use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\Repository;
+use Illuminate\Events\Dispatcher;
 
 /**
  * A recording CredentialResolver that returns fixed credentials and notes when it ran.
@@ -137,6 +148,33 @@ function hostedFieldsSession(array $overrides = []): HostedFieldsSession
         'returnUrl' => 'https://shop.example.com/3ds/return',
         ...$overrides,
     ]);
+}
+
+/**
+ * A hosted fields checkout whose events go to the package's dashboard recorder, then to a listener that always throws.
+ *
+ * The events run through Laravel's own dispatcher, as in an application. The recorder runs
+ * first and the failing listener after it, so each charge event the checkout dispatches again
+ * reaches the recorder again.
+ *
+ * @param  RecordsPaymentActivity  $activity  The store the recorder writes to.
+ * @param  HttpClient  $http  The client answering the gateway calls.
+ */
+function hostedFieldsCheckoutRecordingTo(RecordsPaymentActivity $activity, HttpClient $http): HostedFieldsCheckout
+{
+    $laravel = new Dispatcher;
+    $laravel->listen(PaymentEvent::class, (new RecordingPaymentEventListener($activity))->handle(...));
+    $laravel->listen(PaymentEvent::class, static function (PaymentEvent $event): void {
+        throw new RuntimeException('Listener down');
+    });
+    $events = new LaravelEventDispatcher($laravel);
+
+    return new HostedFieldsCheckout(
+        new PaymentGatewayFactory($http, recordingResolver(testCredentials()), $events),
+        new HostedFieldsTokens('test-secret'),
+        new Repository(new ArrayStore),
+        $events,
+    );
 }
 
 /**

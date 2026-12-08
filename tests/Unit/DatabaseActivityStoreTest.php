@@ -6,6 +6,7 @@ use Hyprpay\Payments\Domain\Command\CaptureRequest;
 use Hyprpay\Payments\Domain\Command\ChargeRequest;
 use Hyprpay\Payments\Domain\Enum\GatewayName;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
+use Hyprpay\Payments\Domain\Http\HttpResponse;
 use Hyprpay\Payments\Domain\Result\PaymentActivityRecord;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Dashboard\Actions\PruneActivityInDatabase;
@@ -425,3 +426,41 @@ it('records each partial capture of a hold the store never saw authorized', func
         ->and((int) $connection->table('hyprpay_payments')->sum('amount_minor'))->toBe(10000)
         ->and($invoice?->paid_status)->toBe('paid');
 });
+
+it('records a hosted fields charge once, however often a failing listener makes the checkout dispatch it again', function (HttpResponse $answer, string $operation, int $payments): void {
+    [$write, , $connection] = databaseActivityStore();
+    $checkout = hostedFieldsCheckoutRecordingTo($write, (new FakeHttpClient)->queue($answer));
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    foreach (range(1, 3) as $ignored) {
+        $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    }
+
+    $attempts = $connection->table('hyprpay_payment_attempts')->get();
+
+    expect($attempts)->toHaveCount(1)
+        ->and($attempts[0]->operation)->toBe($operation)
+        ->and($attempts[0]->reference)->toBe('session-1')
+        ->and($connection->table('hyprpay_payments')->count())->toBe($payments)
+        ->and((int) $connection->table('hyprpay_invoices')->value('attempts_count'))->toBe(1);
+})->with([
+    'an authorized charge' => [fn (): HttpResponse => new HttpResponse(201, (string) json_encode(['id' => 'txn-1', 'status' => 'AUTHORIZED'])), 'PaymentCharged', 1],
+    'a charge the gateway gave no outcome for, with no transaction id' => [fn (): HttpResponse => new HttpResponse(504, ''), 'PaymentCharged', 0],
+    'a charge refused with an error' => [fn (): HttpResponse => new HttpResponse(400, (string) json_encode(['status' => 'INVALID_REQUEST', 'reason' => 'MISSING_FIELD'])), 'HostedFieldsCharged', 0],
+]);
+
+it('records a repeated charge outcome once, but every other repeated record', function (PaymentActivityRecord $record, int $attempts, int $payments): void {
+    [$write, , $connection] = databaseActivityStore();
+
+    $write->record($record);
+    $write->record($record);
+
+    expect($connection->table('hyprpay_payment_attempts')->count())->toBe($attempts)
+        ->and($connection->table('hyprpay_payments')->count())->toBe($payments);
+})->with([
+    'a charge with a transaction id' => [fn (): PaymentActivityRecord => dbRecord('t1', 'ORD-1', PaymentStatus::Captured, 'PaymentCharged'), 1, 1],
+    'a charge known only by its merchant transaction id' => [fn (): PaymentActivityRecord => PaymentActivityRecord::make('PaymentCharged', GatewayName::CybersourceUnifiedCheckout, PaymentStatus::Pending, false, 'ORD-1', null, 'session-1', null, '2026-08-24T00:00:00+00:00'), 1, 0],
+    'a charge with neither id' => [fn (): PaymentActivityRecord => PaymentActivityRecord::make('PaymentCharged', GatewayName::CybersourceUnifiedCheckout, PaymentStatus::Declined, false, 'ORD-1', null, null, null, '2026-08-24T00:00:00+00:00'), 2, 0],
+    'a capture' => [fn (): PaymentActivityRecord => dbRecord('c1', 'ORD-1', PaymentStatus::Captured, 'PaymentCaptured'), 2, 2],
+    'a webhook' => [fn (): PaymentActivityRecord => dbRecord('w1', null, PaymentStatus::Captured, 'WebhookReceived'), 2, 2],
+]);

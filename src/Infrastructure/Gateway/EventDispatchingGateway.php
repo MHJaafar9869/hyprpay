@@ -101,7 +101,7 @@ final readonly class EventDispatchingGateway implements PaymentGatewayInterface
     {
         $result = $this->inner->charge($request);
 
-        $this->events->dispatch(new PaymentCharged($this->name(), $request->orderReference, $request->money, $result));
+        $this->events->dispatch(new PaymentCharged($this->name(), $request->orderReference, $request->money, $result, $request->merchantTransactionId));
 
         return $result;
     }

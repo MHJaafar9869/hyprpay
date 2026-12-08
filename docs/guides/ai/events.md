@@ -15,7 +15,7 @@ Operation → event map (as dispatched in `EventDispatchingGateway`):
 | Operation | Event | Event constructor args (in order) |
 |---|---|---|
 | `createCheckoutSession` | `CheckoutSessionCreated` | `name(), $request->orderReference, $request->money, $session` |
-| `charge` | `PaymentCharged` | `name(), $request->orderReference, $request->money, $result` |
+| `charge` | `PaymentCharged` | `name(), $request->orderReference, $request->money, $result, $request->merchantTransactionId` |
 | `capture` | `PaymentCaptured` | `name(), $request->transactionId, $request->orderReference, $request->money, $result` |
 | `refund` | `PaymentRefunded` | `name(), $request->transactionId, $request->orderReference, $request->money, $result` |
 | `void` | `PaymentVoided` | `name(), $request->transactionId, $request->orderReference, $result` |
@@ -98,6 +98,7 @@ __construct(
     public ?string $orderReference,    // merchant order ref for correlation
     public Money $money,               // amount + currency charged
     public PaymentResult $result,      // normalized outcome
+    public ?string $merchantTransactionId = null, // merchant transaction id the charge was sent with; a hosted fields charge carries its session id
 )
 ```
 
