@@ -79,6 +79,16 @@ final readonly class HostedFieldsCheckout
     private const PAYER_AUTH_FAILED = 'failed';
 
     /**
+     * The CyberSource status of a completed, successful 3-D Secure authentication.
+     */
+    private const STATUS_AUTHENTICATED = 'AUTHENTICATION_SUCCESSFUL';
+
+    /**
+     * The CyberSource status of an enrollment that asks the payer for a challenge.
+     */
+    private const STATUS_CHALLENGE = 'PENDING_AUTHENTICATION';
+
+    /**
      * CyberSource 3-D Secure result fields carried into the charge, keyed by the charge field
      * they fill and valued by the result field they are read from. The ECI and the commerce
      * indicator are handled separately.
@@ -207,7 +217,9 @@ final readonly class HostedFieldsCheckout
      *
      * A frictionless pass is stored as the proof {@see pay()} will use for this transient token; a
      * pending challenge is stored with its authentication transaction id so
-     * {@see validatePayerAuth()} can finish it; a failure is stored as failed.
+     * {@see validatePayerAuth()} can finish it; anything else is stored as failed (see
+     * {@see payerAuthState()}). The returned result reports what was stored: one the server
+     * stored as failed is not a success, whatever the gateway's own flag said.
      *
      * @param  string  $transientToken  Transient token Microform minted for the payer's card.
      * @param  string|null  $referenceId  Device data collection reference id from {@see setupPayerAuth()}.
@@ -237,37 +249,31 @@ final readonly class HostedFieldsCheckout
             device: $device,
         ));
 
-        $state = match (true) {
-            ! $result->success => self::PAYER_AUTH_FAILED,
-            $result->requiresChallenge() => self::PAYER_AUTH_CHALLENGE,
-            default => self::PAYER_AUTH_AUTHENTICATED,
-        };
+        $state = $this->payerAuthState($result, challengeAllowed: true);
 
         $this->rememberPayerAuth($session, $transientToken, $state, $result, null);
 
-        return $result;
+        return $this->asStored($result, $state);
     }
 
     /**
      * Finish a 3-D Secure challenge and keep the server's own result.
      *
-     * The authentication transaction id is the one this server received when it enrolled this
-     * transient token; nothing the browser or the issuer's return page posts is read. A token
-     * that was never enrolled in this session is refused.
+     * Only a card whose stored state is a pending challenge can be validated, so a failed or
+     * already authenticated result can never be turned into a new one. The authentication
+     * transaction id is the one this server received when it enrolled this transient token;
+     * nothing the browser or the issuer's return page posts is read. A validation that does not
+     * prove authentication is stored as failed, and the returned result reports what was stored.
      *
      * @param  string  $transientToken  Transient token the challenge was started for.
      *
-     * @throws HostedFieldsException When the session has expired or the token was not enrolled in this session.
+     * @throws HostedFieldsException When the session has expired, the card's authentication failed, or the card has no challenge in progress in this session.
      * @throws UnsupportedOperationException When the session's gateway does not support hosted fields.
      */
     public function validatePayerAuth(HostedFieldsSession $session, string $transientToken): PayerAuthResult
     {
         $gateway = $this->gateway($session);
-        $authenticationTransactionId = Value::nullableString($this->payerAuthRecord($session, $transientToken)['authenticationTransactionId'] ?? null);
-
-        if ($authenticationTransactionId === null) {
-            throw HostedFieldsException::because(HostedFieldsError::PayerAuthRequired, 'Enroll this card in 3-D Secure before validating it.');
-        }
+        $authenticationTransactionId = $this->pendingChallenge($this->payerAuthRecord($session, $transientToken));
 
         $result = $gateway->validatePayerAuth(new ValidatePayerAuthRequest(
             authenticationTransactionId: $authenticationTransactionId,
@@ -276,11 +282,11 @@ final readonly class HostedFieldsCheckout
             orderReference: $session->reference,
         ));
 
-        $state = $result->success ? self::PAYER_AUTH_AUTHENTICATED : self::PAYER_AUTH_FAILED;
+        $state = $this->payerAuthState($result, challengeAllowed: false);
 
         $this->rememberPayerAuth($session, $transientToken, $state, $result, $authenticationTransactionId);
 
-        return $result;
+        return $this->asStored($result, $state);
     }
 
     /**
@@ -443,6 +449,102 @@ final readonly class HostedFieldsCheckout
                 ? throw HostedFieldsException::because(HostedFieldsError::PayerAuthRequired)
                 : [],
         };
+    }
+
+    /**
+     * The state the server keeps for a 3-D Secure result, decided from an allowlist.
+     *
+     * Authenticated only when the result proves it (see {@see authenticates()}). A challenge only
+     * when enrolling, on `PENDING_AUTHENTICATION` with a step-up URL to send the payer to; a
+     * validation that asks for another challenge has not authenticated anyone. Every other
+     * answer, including a status this code does not know, is failed.
+     *
+     * @param  bool  $challengeAllowed  Whether a pending challenge is an acceptable answer (enrollment only).
+     */
+    private function payerAuthState(PayerAuthResult $result, bool $challengeAllowed): string
+    {
+        $challenge = $challengeAllowed
+            && $result->success
+            && $result->status === self::STATUS_CHALLENGE
+            && $result->requiresChallenge();
+
+        return match (true) {
+            $this->authenticates($result) => self::PAYER_AUTH_AUTHENTICATED,
+            $challenge => self::PAYER_AUTH_CHALLENGE,
+            default => self::PAYER_AUTH_FAILED,
+        };
+    }
+
+    /**
+     * Whether a result proves the cardholder was fully authenticated.
+     *
+     * The status must be `AUTHENTICATION_SUCCESSFUL`. When the result carries an ECI, only a fully
+     * authenticated one (05, or 02 for Mastercard) counts; an attempted (06/01) or
+     * not-authenticated ECI never does, whatever else the result carries. Without an ECI, the
+     * result must carry the issuer's cryptogram: a CAVV or UCAF authentication data.
+     */
+    private function authenticates(PayerAuthResult $result): bool
+    {
+        $information = $result->consumerAuthenticationInformation;
+        $eci = CybersourceEci::fromConsumerAuthentication($information);
+
+        if (! $result->success || $result->status !== self::STATUS_AUTHENTICATED) {
+            return false;
+        }
+
+        return $eci instanceof CybersourceEci
+            ? $eci->isFullyAuthenticated()
+            : filled($information['cavv'] ?? null) || filled($information['ucafAuthenticationData'] ?? null);
+    }
+
+    /**
+     * The authentication transaction id of the card's pending challenge.
+     *
+     * @param  array<string, mixed>  $record  The card's stored 3-D Secure record.
+     *
+     * @throws HostedFieldsException When the card's authentication failed, or it has no challenge in progress.
+     */
+    private function pendingChallenge(array $record): string
+    {
+        $state = $record['state'] ?? null;
+        $authenticationTransactionId = Value::nullableString($record['authenticationTransactionId'] ?? null);
+
+        if ($state === self::PAYER_AUTH_FAILED) {
+            throw HostedFieldsException::because(HostedFieldsError::PayerAuthFailed);
+        }
+
+        if ($state !== self::PAYER_AUTH_CHALLENGE || $authenticationTransactionId === null) {
+            throw HostedFieldsException::because(HostedFieldsError::PayerAuthRequired, 'Only a card with a 3-D Secure challenge in progress can be validated.');
+        }
+
+        return $authenticationTransactionId;
+    }
+
+    /**
+     * The result as the server stored it, so the caller is told what {@see pay()} will accept.
+     *
+     * Returned unchanged when the gateway's own reading agrees with the stored state. Otherwise
+     * it is rebuilt to match: a result stored as failed is not a success, and the step-up URL and
+     * access token are kept only for a challenge the server will validate.
+     */
+    private function asStored(PayerAuthResult $result, string $state): PayerAuthResult
+    {
+        $success = $state !== self::PAYER_AUTH_FAILED;
+        $challenge = $state === self::PAYER_AUTH_CHALLENGE;
+
+        if ($result->success === $success && $result->requiresChallenge() === $challenge) {
+            return $result;
+        }
+
+        return new PayerAuthResult(
+            success: $success,
+            status: $result->status,
+            stepUpUrl: $challenge ? $result->stepUpUrl : null,
+            accessToken: $challenge ? $result->accessToken : null,
+            authenticationTransactionId: $result->authenticationTransactionId,
+            consumerAuthenticationInformation: $result->consumerAuthenticationInformation,
+            raw: $result->raw,
+        );
     }
 
     /**

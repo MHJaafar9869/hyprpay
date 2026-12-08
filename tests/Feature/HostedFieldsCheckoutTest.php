@@ -319,6 +319,54 @@ it('refuses to charge a card whose authentication failed', function (): void {
         ->and(chargeCount($http))->toBe(0);
 });
 
+it('stores a 3-D Secure answer as failed unless it proves authentication or asks for a challenge', function (array $answer): void {
+    $http = (new FakeHttpClient)->queueJson($answer)->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession();
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $enrolled = $checkout->enrollPayerAuth($session, $card);
+
+    expect($enrolled->success)->toBeFalse()
+        ->and($enrolled->requiresChallenge())->toBeFalse()
+        ->and(hostedFieldsError(fn (): PaymentResult => $checkout->pay($session, $card)))->toBe(HostedFieldsError::PayerAuthFailed)
+        ->and(chargeCount($http))->toBe(0);
+})->with([
+    'a pending answer without a step-up URL' => [['status' => 'PENDING_AUTHENTICATION', 'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-1']]],
+    'a success without an ECI or a cryptogram' => [['status' => 'AUTHENTICATION_SUCCESSFUL', 'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-1']]],
+    'a status the checkout does not know' => [['status' => 'SOMETHING_NEW', 'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-1', 'cavv' => 'C']]],
+]);
+
+it('validates only a card whose challenge is in progress', function (array $enrollment, HostedFieldsError $error): void {
+    $http = (new FakeHttpClient)->queueJson($enrollment)->queueJson(['status' => 'AUTHENTICATION_SUCCESSFUL', 'consumerAuthenticationInformation' => ['cavv' => 'C', 'eciRaw' => '05']]);
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession();
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $checkout->enrollPayerAuth($session, $card);
+
+    expect(hostedFieldsError(fn (): PayerAuthResult => $checkout->validatePayerAuth($session, $card)))->toBe($error)
+        ->and($http->requestCount())->toBe(1);
+})->with([
+    'after a failed enrollment' => [['status' => 'AUTHENTICATION_FAILED', 'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-1']], HostedFieldsError::PayerAuthFailed],
+    'after a frictionless pass' => [frictionlessEnrollment(), HostedFieldsError::PayerAuthRequired],
+]);
+
+it('refuses to pay after a failed enrollment even when validation was attempted', function (): void {
+    $http = (new FakeHttpClient)
+        ->queueJson(['status' => 'AUTHENTICATION_FAILED', 'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-1']])
+        ->queueJson(['status' => 'AUTHENTICATION_SUCCESSFUL', 'consumerAuthenticationInformation' => ['cavv' => 'C', 'eciRaw' => '05']]);
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession();
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $checkout->enrollPayerAuth($session, $card);
+    hostedFieldsError(fn (): PayerAuthResult => $checkout->validatePayerAuth($session, $card));
+
+    expect(hostedFieldsError(fn (): PaymentResult => $checkout->pay($session, $card)))->toBe(HostedFieldsError::PayerAuthFailed)
+        ->and(chargeCount($http))->toBe(0);
+});
+
 it('charges without 3-D Secure only when the session does not require it', function (): void {
     $http = (new FakeHttpClient)->queueJson(['id' => 'txn-3', 'status' => 'AUTHORIZED']);
     $card = fakeJwt(['jti' => 'card-1']);
