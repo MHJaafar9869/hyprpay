@@ -799,13 +799,15 @@ transaction id, reconciliation id and reason CyberSource did send. A call gets n
 - the answer was lost after the request went out (a read timeout, a connection reset). A transport
   other than the bundled one is recognised when it throws a PSR-18
   `Psr\Http\Client\NetworkExceptionInterface`;
-- CyberSource's edge answered `504`, or answered `502` with a body that carries no CyberSource
-  status (an empty body or an HTML error page). This includes a `504` whose body could not be read
-  before the timeout;
+- CyberSource's edge answered `504`, or answered `500` or `502` with a body that carries no
+  CyberSource status (an empty body or an HTML error page). This includes a `504` whose body could
+  not be read before the timeout. A `500` or `502` that does carry a CyberSource status is read
+  from that status;
 - CyberSource answered `SERVER_ERROR`, `SERVER_TIMEOUT`, `SERVICE_TIMEOUT` or `PROCESSOR_TIMEOUT`;
 - an automatic retry (below) failed after an earlier attempt may have reached CyberSource. A charge
-  whose first attempt timed out and whose retries were refused, or a capture answered `504` and then
-  `503`, is still reported as unknown, not by its last attempt.
+  whose first attempt timed out and whose retries were refused, a charge answered `500` and then
+  timed out or answered `503`, or a capture answered `504` and then `503`, is still reported as
+  unknown, not by its last attempt.
 
 The money may have moved, so hold the order, reconcile it, and do not let the payer pay again (or
 send the refund or transfer again) until you know. A connection that never opened (DNS failure,

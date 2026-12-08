@@ -29,6 +29,10 @@ use Throwable;
  *  - an intermediary answered HTTP 502 with a body that carries no CyberSource status (empty,
  *    or an HTML error page): it passed the request on and lost the answer. A 502 that does
  *    carry a status is read from that status, below;
+ *  - the server answered HTTP 500 with a body that carries no CyberSource status: it failed
+ *    while it handled the request, so it may have been processed. This is also what the
+ *    retrying transport reports when a 500 was the earliest attempt that may have been
+ *    processed and every retry failed. A 500 that does carry a status is read from that status;
  *  - CyberSource answered with status `SERVER_ERROR`, or with the reason `SERVER_TIMEOUT`,
  *    `SERVICE_TIMEOUT` or `PROCESSOR_TIMEOUT`, in a 2xx or an error body. These say the request
  *    was received and something timed out or broke before a decision was returned.
@@ -43,9 +47,14 @@ final class UnknownOutcome
     private const GATEWAY_TIMEOUT = 504;
 
     /**
-     * HTTP status of a bad gateway: an intermediary got no usable answer from CyberSource.
+     * HTTP statuses that leave the outcome unknown when their body carries no CyberSource status.
+     *
+     * A 500 says the server failed while it handled the request, and a 502 says an intermediary
+     * got no usable answer from CyberSource. Either may follow a request that was processed.
+     *
+     * @var list<int>
      */
-    private const BAD_GATEWAY = 502;
+    private const STATUSLESS_ERRORS = [500, 502];
 
     /**
      * Response statuses that leave the outcome unknown.
@@ -94,7 +103,7 @@ final class UnknownOutcome
     }
 
     /**
-     * Whether an error status alone leaves the outcome unknown: a 504, or a 502 whose body
+     * Whether an error status alone leaves the outcome unknown: a 504, or a 500 or 502 whose body
      * carries no CyberSource status.
      *
      * @param  int  $status  HTTP status of the error response.
@@ -103,6 +112,6 @@ final class UnknownOutcome
     private static function inErrorStatus(int $status, array $response): bool
     {
         return $status === self::GATEWAY_TIMEOUT
-            || ($status === self::BAD_GATEWAY && blank(data_get($response, 'status')));
+            || (in_array($status, self::STATUSLESS_ERRORS, true) && blank(data_get($response, 'status')));
     }
 }
