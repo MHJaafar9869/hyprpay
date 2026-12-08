@@ -482,7 +482,29 @@ it('stores a 3-D Secure answer as failed unless it proves authentication or asks
     'a pending answer without a step-up URL' => [['status' => 'PENDING_AUTHENTICATION', 'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-1']]],
     'a success without an ECI or a cryptogram' => [['status' => 'AUTHENTICATION_SUCCESSFUL', 'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-1']]],
     'a status the checkout does not know' => [['status' => 'SOMETHING_NEW', 'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-1', 'cavv' => 'C']]],
+    'a success with an attempted Visa ECI (06)' => [['status' => 'AUTHENTICATION_SUCCESSFUL', 'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-1', 'cavv' => 'C', 'eciRaw' => '06']]],
+    'a success with an attempted Mastercard ECI (01)' => [['status' => 'AUTHENTICATION_SUCCESSFUL', 'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-1', 'ucafAuthenticationData' => 'U', 'eciRaw' => '01']]],
 ]);
+
+it('stores a validation that asks for another challenge as failed, and refuses to pay with it', function (): void {
+    $http = (new FakeHttpClient)
+        ->queueJson(challengeEnrollment())
+        ->queueJson(['status' => 'PENDING_AUTHENTICATION', 'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-3', 'stepUpUrl' => 'https://acs.test/step-up-again', 'accessToken' => 'another-jwt']])
+        ->queueJson(['id' => 'txn-19', 'status' => 'AUTHORIZED']);
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession();
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $checkout->enrollPayerAuth($session, $card);
+    $validated = $checkout->validatePayerAuth($session, $card);
+
+    expect($validated->success)->toBeFalse()
+        ->and($validated->requiresChallenge())->toBeFalse()
+        ->and($validated->accessToken)->toBeNull()
+        ->and(hostedFieldsError(fn (): PaymentResult => $checkout->pay($session, $card)))->toBe(HostedFieldsError::PayerAuthFailed)
+        ->and(hostedFieldsError(fn (): PayerAuthResult => $checkout->validatePayerAuth($session, $card)))->toBe(HostedFieldsError::PayerAuthFailed)
+        ->and(chargeCount($http))->toBe(0);
+});
 
 it('validates only a card whose challenge is in progress', function (array $enrollment, HostedFieldsError $error): void {
     $http = (new FakeHttpClient)->queueJson($enrollment)->queueJson(['status' => 'AUTHENTICATION_SUCCESSFUL', 'consumerAuthenticationInformation' => ['cavv' => 'C', 'eciRaw' => '05']]);
@@ -1103,14 +1125,25 @@ it('refuses every step before the charge once the session has a pay outcome', fu
         ->and($http->requestCount())->toBe(1);
 });
 
-it('reports a request the gateway refused outright as failed', function (): void {
-    $http = (new FakeHttpClient)->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'MISSING_FIELD', 'message' => 'Declined - The request is missing one or more fields'], 400);
+it('reports a request the gateway refused outright as failed, and stores it so', function (int $status, array $body, string $code): void {
+    $http = (new FakeHttpClient)->queueJson($body, $status);
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
 
-    $result = hostedFieldsCheckout($http)->pay(hostedFieldsSession(['requirePayerAuth' => false]), fakeJwt(['jti' => 'card-1']));
+    $result = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $replay = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
 
     expect($result->status)->toBe(PaymentStatus::Failed)
-        ->and($result->code)->toBe('MISSING_FIELD');
-});
+        ->and($result->outcomeUnknown)->toBeFalse()
+        ->and($result->code)->toBe($code)
+        ->and($replay->status)->toBe(PaymentStatus::Failed)
+        ->and($replay->code)->toBe($code)
+        ->and(chargeCount($http))->toBe(1);
+})->with([
+    'a 400' => [400, ['status' => 'INVALID_REQUEST', 'reason' => 'MISSING_FIELD', 'message' => 'Declined - The request is missing one or more fields'], 'MISSING_FIELD'],
+    'a 404' => [404, ['status' => 'NOT_FOUND', 'reason' => 'NOT_FOUND', 'message' => 'The requested resource does not exist'], 'NOT_FOUND'],
+    'a 422' => [422, ['status' => 'INVALID_REQUEST', 'reason' => 'PROCESSOR_ERROR', 'message' => 'Unprocessable entity'], 'PROCESSOR_ERROR'],
+]);
 
 it('keeps gateway and transport text out of an outcome built from a charge error, and in the event and the log', function (int $status, PaymentStatus $outcome): void {
     $http = (new FakeHttpClient)->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'MISSING_FIELD', 'message' => 'Declined - The request is missing one or more fields'], $status);
