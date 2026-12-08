@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Hyprpay\Payments\Domain\Command\CaptureRequest;
+use Hyprpay\Payments\Domain\Command\ChargeRequest;
 use Hyprpay\Payments\Domain\Enum\GatewayName;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Result\PaymentActivityRecord;
@@ -346,4 +347,81 @@ it('marks an order paid from a CyberSource capture alone', function (): void {
         ->and($invoice?->paid_status)->toBe('paid')
         ->and($invoice?->status)->toBe('captured')
         ->and($connection->table('hyprpay_payments')->count())->toBe(1);
+});
+
+/**
+ * Run calls through a CyberSource gateway over the given fake client and record every event they dispatch.
+ *
+ * @param  Closure(EventDispatchingGateway): void  $calls
+ */
+function dbRecordCybersourceCalls(RecordActivityToDatabase $write, FakeHttpClient $http, Closure $calls): void
+{
+    $events = new RecordingEventDispatcher;
+    $calls(new EventDispatchingGateway(new CybersourceUnifiedCheckoutGateway(testCredentials(), $http), $events));
+
+    $listener = new RecordingPaymentEventListener($write);
+
+    foreach ($events->dispatched() as $event) {
+        $listener->handle($event);
+    }
+}
+
+it('records one payment for an authorization captured in two parts', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $http = (new FakeHttpClient)
+        ->queueJson(['id' => 'auth_1', 'status' => 'AUTHORIZED'], 201)
+        ->queueJson(['id' => 'cap_1', 'status' => 'PENDING'], 201)
+        ->queueJson(['id' => 'cap_2', 'status' => 'PENDING'], 201);
+
+    dbRecordCybersourceCalls($write, $http, static function (EventDispatchingGateway $gateway): void {
+        $gateway->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(10000, 'USD'), capture: false, orderReference: 'ORD-A'));
+        $gateway->capture(new CaptureRequest(transactionId: 'auth_1', money: Money::minor(6000, 'USD'), orderReference: 'ORD-A', idempotencyKey: 'c1'));
+        $gateway->capture(new CaptureRequest(transactionId: 'auth_1', money: Money::minor(4000, 'USD'), orderReference: 'ORD-A', idempotencyKey: 'c2'));
+    });
+
+    $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-A')->first();
+    $payments = $connection->table('hyprpay_payments')->get();
+
+    expect($payments)->toHaveCount(1)
+        ->and($payments[0]->status)->toBe('authorized')
+        ->and((int) $payments[0]->amount_minor)->toBe(10000)
+        ->and((int) $connection->table('hyprpay_payments')->sum('amount_minor'))->toBe(10000)
+        ->and($invoice?->paid_status)->toBe('paid')
+        ->and($invoice?->status)->toBe('captured')
+        ->and((int) $invoice?->amount_minor)->toBe(10000)
+        ->and((int) $invoice?->attempts_count)->toBe(3)
+        ->and($connection->table('hyprpay_payment_attempts')->count())->toBe(3);
+});
+
+it('records no second payment for a capture of a recorded authorization sent without an order reference', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $http = (new FakeHttpClient)
+        ->queueJson(['id' => 'auth_1', 'status' => 'AUTHORIZED'], 201)
+        ->queueJson(['id' => 'cap_1', 'status' => 'PENDING'], 201);
+
+    dbRecordCybersourceCalls($write, $http, static function (EventDispatchingGateway $gateway): void {
+        $gateway->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(10000, 'USD'), capture: false, orderReference: 'ORD-A'));
+        $gateway->capture(new CaptureRequest(transactionId: 'auth_1', money: Money::minor(10000, 'USD'), idempotencyKey: 'c1'));
+    });
+
+    expect($connection->table('hyprpay_payments')->count())->toBe(1)
+        ->and($connection->table('hyprpay_payments')->value('status'))->toBe('authorized');
+});
+
+it('records each partial capture of a hold the store never saw authorized', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $http = (new FakeHttpClient)
+        ->queueJson(['id' => 'cap_1', 'status' => 'PENDING'], 201)
+        ->queueJson(['id' => 'cap_2', 'status' => 'PENDING'], 201);
+
+    dbRecordCybersourceCalls($write, $http, static function (EventDispatchingGateway $gateway): void {
+        $gateway->capture(new CaptureRequest(transactionId: 'auth_1', money: Money::minor(6000, 'USD'), orderReference: 'ORD-H', idempotencyKey: 'c1'));
+        $gateway->capture(new CaptureRequest(transactionId: 'auth_1', money: Money::minor(4000, 'USD'), orderReference: 'ORD-H', idempotencyKey: 'c2'));
+    });
+
+    $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-H')->first();
+
+    expect($connection->table('hyprpay_payments')->count())->toBe(2)
+        ->and((int) $connection->table('hyprpay_payments')->sum('amount_minor'))->toBe(10000)
+        ->and($invoice?->paid_status)->toBe('paid');
 });
