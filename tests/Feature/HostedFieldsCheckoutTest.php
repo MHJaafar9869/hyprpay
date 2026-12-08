@@ -27,6 +27,7 @@ use Hyprpay\Payments\Tests\Support\MemoryLogger;
 use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\Repository;
 use Illuminate\Support\Carbon;
+use Psr\Log\AbstractLogger;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -541,6 +542,31 @@ it('returns the stored outcome when a HostedFieldsCharged listener throws, and d
         ->and(hostedFieldsEventCount($events->dispatched, PaymentCharged::class))->toBe(1)
         ->and($logger->records)->toHaveCount(1)
         ->and($logger->records[0]['context']['event'])->toBe('HostedFieldsCharged');
+});
+
+it('stores and returns the charge outcome even when the logger itself fails', function (): void {
+    $http = (new FakeHttpClient)->queueBody('{"reason":"SERVER_ERROR"}', 502);
+    $logger = new class extends AbstractLogger
+    {
+        /**
+         * Fail, as a logger with an unwritable file would.
+         *
+         * @param  array<mixed>  $context
+         */
+        public function log($level, string|Stringable $message, array $context = []): void
+        {
+            throw new RuntimeException('Log file is not writable');
+        }
+    };
+    $checkout = hostedFieldsCheckout($http, hostedFieldsFailingDispatcher(HostedFieldsCharged::class, 1), logger: $logger);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $first = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $replay = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect($first->status)->toBe(PaymentStatus::Pending)
+        ->and($replay->status)->toBe(PaymentStatus::Pending)
+        ->and(chargeCount($http))->toBe(1);
 });
 
 it('refuses a second charge while the first is still running', function (): void {

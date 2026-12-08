@@ -432,21 +432,58 @@ final readonly class HostedFieldsCheckout
             merchantTransactionId: $session->id,
         );
 
+        $throwable = null;
+
         try {
             $result = $gateway->charge($request);
-            $answered = true;
         } catch (Throwable $throwable) {
-            $result = $this->unansweredCharge($session, $throwable);
-            $answered = false;
+            $result = $this->unansweredCharge($throwable);
         }
 
+        $answered = ! $throwable instanceof Throwable;
         $unannounced = $this->chargeEvents($answered);
 
         $this->storeOutcome($session, $result, $answered, $unannounced);
         $this->cache->forget($this->payerAuthKey($session, $transientToken));
+        $this->reportChargeError($session, $result, $throwable);
         $this->announce($session, $result, $answered, $unannounced);
 
         return $result;
+    }
+
+    /**
+     * Log the error a charge raised, once its outcome is stored.
+     *
+     * @param  Throwable|null  $failure  The error the charge raised, or null when the driver returned a result.
+     */
+    private function reportChargeError(HostedFieldsSession $session, PaymentResult $result, ?Throwable $failure): void
+    {
+        if (! $failure instanceof Throwable) {
+            return;
+        }
+
+        $this->report('warning', 'gateway.hosted_fields.charge_error', [
+            'session' => $session->id,
+            'order' => $session->reference,
+            'status' => $result->status->value,
+            'exception' => $failure,
+        ]);
+    }
+
+    /**
+     * Log something the checkout handled instead of throwing, without letting the logger throw.
+     *
+     * It is only called once the charge's outcome is stored, and the payer must get that outcome
+     * whatever happens next, so a logger that fails (an unwritable log file) is ignored too.
+     *
+     * @param  array<string, mixed>  $context
+     */
+    private function report(string $level, string $message, array $context): void
+    {
+        try {
+            $this->logger?->log($level, $message, $context);
+        } catch (Throwable) {
+        }
     }
 
     /**
@@ -532,7 +569,7 @@ final readonly class HostedFieldsCheckout
         try {
             $this->events->dispatch($event);
         } catch (Throwable $throwable) {
-            $this->logger?->error('gateway.hosted_fields.listener_failed', [
+            $this->report('error', 'gateway.hosted_fields.listener_failed', [
                 'event' => class_basename($event),
                 'session' => $session->id,
                 'order' => $session->reference,
@@ -552,21 +589,13 @@ final readonly class HostedFieldsCheckout
      * payer through it or through a replay: whoever shows it uses the status's own wording. The
      * detail stays on the server. The gateway's error body, when there is one, is the result's
      * `raw` payload, which the charge events carry and the stored outcome does not; the error
-     * itself is logged with the session id and order reference.
+     * itself is logged once the outcome is stored (see {@see reportChargeError()}).
      */
-    private function unansweredCharge(HostedFieldsSession $session, Throwable $throwable): PaymentResult
+    private function unansweredCharge(Throwable $throwable): PaymentResult
     {
         $raw = $throwable instanceof GatewayRequestException ? $throwable->response : [];
-        $refused = $throwable instanceof GatewayRequestException && $this->refused($throwable);
 
-        $this->logger?->warning('gateway.hosted_fields.charge_error', [
-            'session' => $session->id,
-            'order' => $session->reference,
-            'refused' => $refused,
-            'exception' => $throwable,
-        ]);
-
-        if ($refused) {
+        if ($throwable instanceof GatewayRequestException && $this->refused($throwable)) {
             return new PaymentResult(
                 success: false,
                 status: PaymentStatus::Failed,
