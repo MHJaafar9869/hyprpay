@@ -337,3 +337,31 @@ it('returns any other 4xx after an earlier attempt that may have been processed 
     'a 400 for a missing field' => [new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"MISSING_FIELD"}')],
     'a 422' => [new HttpResponse(422, '{}')],
 ]);
+
+/**
+ * Whether running the call decoded a body that is not JSON, read from json_last_error().
+ *
+ * json_last_error() reports the last json_decode() call. A valid decode first resets it, so only a
+ * decode the call itself made can leave it set.
+ *
+ * @param  Closure(): mixed  $call
+ */
+function decodedInvalidJsonDuring(Closure $call): bool
+{
+    json_decode('{}');
+    $call();
+
+    return json_last_error() !== JSON_ERROR_NONE;
+}
+
+it('decodes the body of an answer it returns as is only when it is a 400', function (int $status, bool $decoded): void {
+    $client = retrying((new FakeHttpClient)->queueBody('<html>not json</html>', $status), maxAttempts: 3);
+
+    expect(decodedInvalidJsonDuring(static fn (): HttpResponse => $client->send(retryRequest())))->toBe($decoded);
+})->with([
+    'a 200' => [200, false],
+    'a 201' => [201, false],
+    'a 404' => [404, false],
+    'a 409' => [409, false],
+    'a 400, which may name a duplicate request' => [400, true],
+]);
