@@ -106,8 +106,8 @@ final class GatewayServiceProvider extends ServiceProvider
             if (Value::bool($config->get('gateway.http.rate_limit'))) {
                 $transport = new RateLimitingHttpClient(
                     $transport,
-                    Value::int($config->get('gateway.http.rate_limit_max_requests'), 10),
-                    Value::int($config->get('gateway.http.rate_limit_per_seconds'), 1),
+                    self::httpRateLimitMaxRequests($config),
+                    self::httpRateLimitPerSeconds($config),
                 );
             }
 
@@ -225,7 +225,8 @@ final class GatewayServiceProvider extends ServiceProvider
      * dispatches events only while `gateway.events.enabled` is on. The checkout and the routes'
      * controller log what they handle instead of throwing (a charge error, a failing charge
      * listener, a gateway error) to the package's log channel. The checkout's pay lock is held for as long as the HTTP
-     * transport can take to answer a charge (see {@see hostedFieldsLockSeconds()}).
+     * transport can take to answer a charge, rate limiting included, or for a session's longest
+     * lifetime when the transport sets no timeout (see {@see hostedFieldsLockSeconds()}).
      */
     private function registerHostedFields(): void
     {
@@ -260,22 +261,68 @@ final class GatewayServiceProvider extends ServiceProvider
     /**
      * How long a hosted fields charge may hold its pay lock, from the HTTP transport settings.
      *
-     * Read from the same settings the {@see RetryingHttpClient} is built with
-     * ({@see httpTimeoutSeconds()}, {@see httpAttempts()}, {@see httpRetryBaseDelayMs()}). That
-     * client makes up to that many attempts of up to the timeout each, and sleeps
+     * Read from the same settings the {@see RetryingHttpClient} and the
+     * {@see RateLimitingHttpClient} are built with ({@see httpTimeoutSeconds()},
+     * {@see httpAttempts()}, {@see httpRetryBaseDelayMs()}, {@see httpRateLimitWaitSeconds()}).
+     * The retry client makes up to that many attempts of up to the timeout each, and sleeps
      * `baseDelayMs * 2^(n-1)` after failed attempt n whenever another attempt follows, so the
-     * attempts - 1 sleeps add up to `baseDelayMs * (2^(attempts-1) - 1)`. The lock covers all of
-     * that plus a margin for the work around the call (the cache writes and the event listeners),
-     * so it cannot expire while a charge is still waiting on the gateway.
+     * attempts - 1 sleeps add up to `baseDelayMs * (2^(attempts-1) - 1)`. With rate limiting on,
+     * each attempt may also wait for the limiter first. The lock covers all of that plus a margin
+     * for the work around the call (the cache writes and the event listeners), so it cannot
+     * expire while a charge is still waiting on the gateway.
+     *
+     * A timeout of 0 or less (a blank `GATEWAY_HTTP_TIMEOUT` reads as 0) sets no read timeout, so
+     * an attempt has no upper bound. The lock is then held for
+     * {@see HostedFieldsCheckout::MAX_TTL_SECONDS}, the longest a session can live: by the time
+     * it expires, the session has expired too, and an expired session with no outcome is never
+     * charged. A process killed mid-charge (a web server's own request timeout, say) leaves the
+     * session refused as in progress until then; settle that order by its reference.
      */
     private static function hostedFieldsLockSeconds(ConfigRepository $config): int
     {
+        $timeout = self::httpTimeoutSeconds($config);
+
+        if ($timeout <= 0) {
+            return HostedFieldsCheckout::MAX_TTL_SECONDS;
+        }
+
         $attempts = self::httpAttempts($config);
         $backoffMs = self::httpRetryBaseDelayMs($config) * ((2 ** ($attempts - 1)) - 1);
 
-        return self::httpTimeoutSeconds($config) * $attempts
+        return ($timeout + self::httpRateLimitWaitSeconds($config)) * $attempts
             + (int) ceil($backoffMs / 1000)
             + self::HOSTED_FIELDS_LOCK_MARGIN_SECONDS;
+    }
+
+    /**
+     * The longest the rate limiter can hold back one attempt, in whole seconds; 0 when `gateway.http.rate_limit` is off.
+     *
+     * The {@see RateLimitingHttpClient} refills `max_requests` tokens every `per_seconds`, and an
+     * attempt that finds the bucket empty waits for one token: at most `per_seconds / max_requests`.
+     */
+    private static function httpRateLimitWaitSeconds(ConfigRepository $config): int
+    {
+        if (! Value::bool($config->get('gateway.http.rate_limit'))) {
+            return 0;
+        }
+
+        return (int) ceil(self::httpRateLimitPerSeconds($config) / self::httpRateLimitMaxRequests($config));
+    }
+
+    /**
+     * Requests the rate limiter admits per window (`gateway.http.rate_limit_max_requests`, 10 by default), at least 1.
+     */
+    private static function httpRateLimitMaxRequests(ConfigRepository $config): int
+    {
+        return max(1, Value::int($config->get('gateway.http.rate_limit_max_requests'), 10));
+    }
+
+    /**
+     * Length of the rate limiter's window in seconds (`gateway.http.rate_limit_per_seconds`, 1 by default), at least 1.
+     */
+    private static function httpRateLimitPerSeconds(ConfigRepository $config): int
+    {
+        return max(1, Value::int($config->get('gateway.http.rate_limit_per_seconds'), 1));
     }
 
     /**

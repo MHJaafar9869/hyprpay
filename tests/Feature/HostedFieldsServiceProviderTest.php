@@ -247,6 +247,32 @@ it('holds the pay lock for every attempt the retry client makes and every backof
     'a negative retry count' => [['timeout' => 20, 'retries' => -1, 'retry_base_delay_ms' => 200], 20, 1, 200, 50],
 ]);
 
+it("adds the rate limiter's longest wait to every attempt the pay lock covers", function (array $http, int $expected): void {
+    [$app, $client, , , $store] = hostedFieldsProviderContainer(['app' => ['key' => 'base64:app-key'], 'gateway' => ['http' => $http]]);
+    $client->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+
+    $app->make(HostedFieldsCheckout::class)->pay(hostedFieldsSession(['requirePayerAuth' => false]), fakeJwt(['jti' => 'card-1']));
+
+    expect($store->lockSeconds)->toBe([$expected]);
+})->with([
+    'two requests per five seconds, so up to 3 seconds per attempt' => [['timeout' => 10, 'retries' => 2, 'retry_base_delay_ms' => 200, 'rate_limit' => true, 'rate_limit_max_requests' => 2, 'rate_limit_per_seconds' => 5], 70],
+    'the limiter defaults, so up to 1 second per attempt' => [['timeout' => 10, 'retries' => 2, 'retry_base_delay_ms' => 200, 'rate_limit' => true], 64],
+    'a zero window and limit, read as one request per second' => [['timeout' => 10, 'retries' => 2, 'retry_base_delay_ms' => 200, 'rate_limit' => true, 'rate_limit_max_requests' => 0, 'rate_limit_per_seconds' => 0], 64],
+    'rate limiting off' => [['timeout' => 10, 'retries' => 2, 'retry_base_delay_ms' => 200, 'rate_limit' => false, 'rate_limit_max_requests' => 2, 'rate_limit_per_seconds' => 5], 61],
+]);
+
+it('holds the pay lock for the longest session lifetime when the transport sets no timeout', function (int $timeout): void {
+    [$app, $client, , , $store] = hostedFieldsProviderContainer(['app' => ['key' => 'base64:app-key'], 'gateway' => ['http' => ['timeout' => $timeout, 'retries' => 2, 'rate_limit' => true]]]);
+    $client->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+
+    $app->make(HostedFieldsCheckout::class)->pay(hostedFieldsSession(['requirePayerAuth' => false]), fakeJwt(['jti' => 'card-1']));
+
+    expect($store->lockSeconds)->toBe([HostedFieldsCheckout::MAX_TTL_SECONDS]);
+})->with([
+    'a timeout of 0, which a blank GATEWAY_HTTP_TIMEOUT also gives' => 0,
+    'a negative timeout' => -1,
+]);
+
 it('limits enrollments per session to the configured number', function (): void {
     [$app, $http] = hostedFieldsProviderContainer(['app' => ['key' => 'base64:app-key'], 'gateway' => ['hosted_fields' => ['max_enrollments' => 1]]]);
     $http->queueJson(['status' => 'AUTHENTICATION_FAILED']);

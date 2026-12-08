@@ -186,7 +186,9 @@ return [
     | enrollments one session may start. `cache` names the cache store holding
     | 3-D Secure results, pay outcomes and locks; it must be shared by every web
     | server and support atomic locks (null uses the default store). The pay lock
-    | is held for as long as the `http` settings above allow a charge to take.
+    | is held for as long as the `http` settings above allow a charge to take,
+    | rate limiting included. With an `http.timeout` of 0 (no limit, which is
+    | also what a blank GATEWAY_HTTP_TIMEOUT gives) it is held for one day.
     |
     | The routes are off by default. When enabled they are served under `prefix`
     | behind `middleware` and the package's own token, origin and CORS check. Keep
