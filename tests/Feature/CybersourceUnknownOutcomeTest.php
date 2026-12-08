@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\NetworkTimeoutException;
+use GuzzleHttp\Exception\ResponseException;
+use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\Request;
+use GuzzleHttp\Psr7\Response as Psr7Response;
 use Hyprpay\Payments\Domain\Command\CaptureRequest;
 use Hyprpay\Payments\Domain\Command\ChargeRequest;
 use Hyprpay\Payments\Domain\Command\CreditRequest;
@@ -21,8 +24,13 @@ use Hyprpay\Payments\Domain\ValueObject\EncryptedWalletToken;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\CybersourceUnifiedCheckoutGateway;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
+use Hyprpay\Payments\Infrastructure\Http\LaravelHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\RetryingHttpClient;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Factory;
+use Illuminate\Http\Client\Request as LaravelRequest;
+use Psr\Http\Client\NetworkExceptionInterface;
+use Psr\Http\Message\RequestInterface;
 
 /**
  * An HttpClient that records each request and throws the given failure for it, the way
@@ -184,5 +192,109 @@ it('never resends a keyless capture that got a 504 through the retrying client',
         ->capture(new CaptureRequest(transactionId: 'auth_1', money: Money::minor(2500, 'USD')));
 
     expect($fake->requestCount())->toBe(1)
+        ->and($result->outcomeUnknown)->toBeTrue();
+});
+
+/**
+ * An HttpClient that ends each attempt with the next outcome in turn: a response is returned and
+ * a throwable is thrown. It also counts the attempts.
+ *
+ * @param  list<HttpResponse|Throwable>  $outcomes
+ */
+function unknownOutcomeSequence(array $outcomes): HttpClient
+{
+    return new class($outcomes) implements HttpClient
+    {
+        public int $attempts = 0;
+
+        /**
+         * @param  list<HttpResponse|Throwable>  $outcomes
+         */
+        public function __construct(private readonly array $outcomes) {}
+
+        public function send(HttpRequest $request): HttpResponse
+        {
+            $outcome = $this->outcomes[$this->attempts++];
+
+            return $outcome instanceof HttpResponse ? $outcome : throw $outcome;
+        }
+    };
+}
+
+it('holds a keyed charge as pending when the retries after a lost answer are refused', function (): void {
+    $inner = unknownOutcomeSequence([unknownOutcomeReadTimeout(), unknownOutcomeConnectionRefused(), unknownOutcomeConnectionRefused()]);
+    $http = new RetryingHttpClient($inner, retryableExceptions: [ConnectionException::class], sleeper: static fn (int $microseconds): null => null);
+
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1'));
+
+    expect($inner->attempts)->toBe(3)
+        ->and($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->outcomeUnknown)->toBeTrue();
+});
+
+it('holds a keyed capture as pending when the retries after a 504 are answered 503', function (): void {
+    $fake = (new FakeHttpClient)
+        ->queueBody('<html>Gateway Timeout</html>', 504)
+        ->queueBody('<html>Service Unavailable</html>', 503)
+        ->queueBody('<html>Service Unavailable</html>', 503);
+    $http = new RetryingHttpClient($fake, sleeper: static fn (int $microseconds): null => null);
+
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->capture(new CaptureRequest(transactionId: 'auth_1', money: Money::minor(2500, 'USD'), idempotencyKey: 'cap-1'));
+
+    expect($fake->requestCount())->toBe(3)
+        ->and($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->outcomeUnknown)->toBeTrue();
+});
+
+it('holds a money call answered 502 with no CyberSource status as pending', function (Closure $call, string $body): void {
+    $http = (new FakeHttpClient)->queueBody($body, 502);
+
+    $result = $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $http));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->outcomeUnknown)->toBeTrue();
+})->with(unknownOutcomeMoneyCalls())->with([
+    'an html page' => '<html>Bad Gateway</html>',
+    'an empty body' => '',
+]);
+
+it('reads a 502 that carries a CyberSource status from that status', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'INVALID_DATA'], 502);
+
+    expect(fn (): PaymentResult => (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'))))
+        ->toThrow(GatewayRequestException::class);
+});
+
+it('holds a charge as pending when a 504 arrived but reading its body timed out', function (): void {
+    $factory = new Factory;
+    $factory->fake(static fn (LaravelRequest $request): mixed => Create::rejectionFor(new ResponseException(
+        'cURL error 28: Operation timed out after 30000 milliseconds',
+        $request->toPsrRequest(),
+        new Psr7Response(504, ['Content-Type' => 'text/html'], '<html>'),
+    )));
+
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), new LaravelHttpClient($factory, 1)))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1'));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->outcomeUnknown)->toBeTrue();
+});
+
+it('holds a charge as pending when a PSR-18 client of another kind loses the answer', function (): void {
+    $failure = new class('Idle timeout reached') extends RuntimeException implements NetworkExceptionInterface
+    {
+        public function getRequest(): RequestInterface
+        {
+            return new Request('POST', 'https://apitest.cybersource.com/pts/v2/payments');
+        }
+    };
+
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), unknownOutcomeThrowingClient($failure)))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1'));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
         ->and($result->outcomeUnknown)->toBeTrue();
 });

@@ -24,6 +24,9 @@ use Throwable;
  *    (a read timeout, a connection reset). A connection that never opened is still a failure,
  *    see {@see TransportFailure::neverSent()};
  *  - CyberSource's edge answered HTTP 504, having stopped waiting for the payment service;
+ *  - an intermediary answered HTTP 502 with a body that carries no CyberSource status (empty,
+ *    or an HTML error page): it passed the request on and lost the answer. A 502 that does
+ *    carry a status is read from that status, below;
  *  - CyberSource answered with status `SERVER_ERROR`, or with the reason `SERVER_TIMEOUT`,
  *    `SERVICE_TIMEOUT` or `PROCESSOR_TIMEOUT`, in a 2xx or an error body. These say the request
  *    was received and something timed out or broke before a decision was returned.
@@ -36,6 +39,11 @@ final class UnknownOutcome
      * HTTP status of a gateway timeout: an intermediary stopped waiting for CyberSource's answer.
      */
     private const GATEWAY_TIMEOUT = 504;
+
+    /**
+     * HTTP status of a bad gateway: an intermediary got no usable answer from CyberSource.
+     */
+    private const BAD_GATEWAY = 502;
 
     /**
      * Response statuses that leave the outcome unknown.
@@ -79,7 +87,20 @@ final class UnknownOutcome
     public static function inFailure(Throwable $exception): bool
     {
         return $exception instanceof GatewayRequestException
-            ? $exception->status === self::GATEWAY_TIMEOUT || self::inResponse($exception->response)
+            ? self::inErrorStatus($exception->status, $exception->response) || self::inResponse($exception->response)
             : TransportFailure::is($exception) && ! TransportFailure::neverSent($exception);
+    }
+
+    /**
+     * Whether an error status alone leaves the outcome unknown: a 504, or a 502 whose body
+     * carries no CyberSource status.
+     *
+     * @param  int  $status  HTTP status of the error response.
+     * @param  array<string, mixed>  $response  Decoded body of the error response, empty when it was not JSON.
+     */
+    private static function inErrorStatus(int $status, array $response): bool
+    {
+        return $status === self::GATEWAY_TIMEOUT
+            || ($status === self::BAD_GATEWAY && blank(data_get($response, 'status')));
     }
 }

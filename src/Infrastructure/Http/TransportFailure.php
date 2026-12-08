@@ -8,6 +8,7 @@ use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\TransferException;
 use Hyprpay\Payments\Infrastructure\Support\Value;
 use Illuminate\Http\Client\ConnectionException;
+use Psr\Http\Client\NetworkExceptionInterface;
 use Throwable;
 
 /**
@@ -26,17 +27,27 @@ use Throwable;
  * where a `request_size` of zero means no request byte left this server; Guzzle 8 raises a
  * {@see ConnectException} only when the connection could not be established. Anything else,
  * including a failure from a transport that is not Guzzle, is treated as possibly sent.
+ *
+ * A transport that is not Guzzle is recognised when it throws a PSR-18
+ * {@see NetworkExceptionInterface} (the request could not be completed and no response was
+ * received). It carries no proof of whether the request left, so it is always read as possibly
+ * sent. A transport that throws anything else is not recognised as a transport failure at all.
  */
 final class TransportFailure
 {
     /**
      * Whether the throwable is a transport failure: the call ended without any HTTP response.
      *
+     * Covers Laravel's {@see ConnectionException}, any Guzzle {@see TransferException}, and the
+     * PSR-18 {@see NetworkExceptionInterface} other HTTP clients throw for a network failure.
+     *
      * @param  Throwable  $exception  The failure the HTTP client threw.
      */
     public static function is(Throwable $exception): bool
     {
-        return $exception instanceof ConnectionException || $exception instanceof TransferException;
+        return $exception instanceof ConnectionException
+            || $exception instanceof TransferException
+            || $exception instanceof NetworkExceptionInterface;
     }
 
     /**

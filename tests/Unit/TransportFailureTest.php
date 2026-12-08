@@ -10,6 +10,8 @@ use GuzzleHttp\Exception\TransferException;
 use GuzzleHttp\Psr7\Request;
 use Hyprpay\Payments\Infrastructure\Http\TransportFailure;
 use Illuminate\Http\Client\ConnectionException;
+use Psr\Http\Client\NetworkExceptionInterface;
+use Psr\Http\Message\RequestInterface;
 
 /**
  * A Guzzle 7 style transfer failure: it carries cURL's transfer info as its handler context.
@@ -30,6 +32,17 @@ final class CurlInfoTransferException extends TransferException
     public function getHandlerContext(): array
     {
         return $this->context;
+    }
+}
+
+/**
+ * A network failure thrown by a PSR-18 client that is not Guzzle.
+ */
+final class Psr18NetworkFailure extends RuntimeException implements NetworkExceptionInterface
+{
+    public function getRequest(): RequestInterface
+    {
+        return new Request('POST', 'https://gateway.test/charge');
     }
 }
 
@@ -70,4 +83,11 @@ it('treats a failure with no transport proof as possibly sent', function (): voi
         ->and(TransportFailure::neverSent(new RuntimeException('not a transport failure')))->toBeFalse()
         ->and(TransportFailure::is(new RuntimeException('not a transport failure')))->toBeFalse()
         ->and(TransportFailure::is(new ConnectionException('timed out')))->toBeTrue();
+});
+
+it('reads a PSR-18 network failure from another client as a transport failure that may have been sent', function (): void {
+    $failure = new Psr18NetworkFailure('Idle timeout reached');
+
+    expect(TransportFailure::is($failure))->toBeTrue()
+        ->and(TransportFailure::neverSent($failure))->toBeFalse();
 });
