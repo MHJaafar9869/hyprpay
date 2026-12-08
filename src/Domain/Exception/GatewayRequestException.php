@@ -27,6 +27,17 @@ final class GatewayRequestException extends GatewayException
     private const MERCHANT_CREDENTIAL_STATUSES = [401, 403];
 
     /**
+     * HTTP statuses which say the gateway did not handle the request, so it may be sent again.
+     *
+     * A 408 says the server stopped waiting for the request, a 429 that it refused the request
+     * for its rate, and a 503 that it could not take the request at all (RFC 9110, sections
+     * 15.5.9 and 15.6.4; RFC 6585, section 4).
+     *
+     * @var list<int>
+     */
+    private const RETRYABLE_STATUSES = [408, 429, 503];
+
+    /**
      * Capture the details of a failed gateway API request.
      *
      * @param  int  $status  HTTP status code returned by the gateway.
@@ -101,14 +112,17 @@ final class GatewayRequestException extends GatewayException
     }
 
     /**
-     * Determine whether the failure is transient and the request may safely be retried.
+     * Determine whether the failure is transient and the gateway did not handle the request, so it may be sent again.
      *
-     * Returns true for status codes that indicate timeouts, rate limiting, or
-     * temporary gateway unavailability (408, 429, 502, 503, 504).
+     * True only for a 408, 429 or 503 ({@see RETRYABLE_STATUSES}). False for a 500, 502 or 504:
+     * the server failed while it handled the request, or an intermediary passed the request on
+     * and then lost the answer, so a call that moves money may have been processed. Sending it
+     * again could charge, capture or refund twice. Reconcile such a call (by order reference, for
+     * example) before sending it again. False for every other status too.
      */
     public function isRetryable(): bool
     {
-        return in_array($this->status, [408, 429, 502, 503, 504], true);
+        return in_array($this->status, self::RETRYABLE_STATUSES, true);
     }
 
     /**

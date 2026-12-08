@@ -2196,10 +2196,14 @@
       </div>
 
       <h3>Retries and money</h3>
-      <p>A retry is a second attempt at a request that may already have been received. That is safe
-         here because every write carries an idempotency key and the payload builders are
-         deterministic — no <code>uniqid()</code>, no timestamps — so the same inputs produce a
-         byte-identical request the gateway can deduplicate.</p>
+      <p>A retry is a second attempt at a request that may already have been received. The payload
+         builders are deterministic (no <code>uniqid()</code>, no timestamps), so the same inputs
+         produce a byte-identical request. A retry is safe when the gateway can deduplicate that
+         request, by an idempotency key or by another reference it deduplicates on, such as the
+         order reference. Not every call carries one. CyberSource marks a call that moves money and
+         has no key as not replayable: it is sent once, and retried only when the connection
+         provably never opened. A keyless call its driver does not mark, such as a Tamara capture or
+         refund, is retried like any other, with nothing for the gateway to deduplicate it by.</p>
       <p>But CyberSource's deduplication window is bounded. A retry seconds later is caught by the
          key; one hours later is not. For anything spaced beyond the immediate,
          <code>findSuccessfulTransactionByReference()</code> before re-charging, and set a

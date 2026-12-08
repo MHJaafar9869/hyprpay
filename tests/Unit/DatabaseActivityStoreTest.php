@@ -2,12 +2,19 @@
 
 declare(strict_types=1);
 
+use Hyprpay\Payments\Domain\Command\CaptureRequest;
 use Hyprpay\Payments\Domain\Enum\GatewayName;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Result\PaymentActivityRecord;
+use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Dashboard\Actions\PruneActivityInDatabase;
 use Hyprpay\Payments\Infrastructure\Dashboard\Actions\RecordActivityToDatabase;
 use Hyprpay\Payments\Infrastructure\Dashboard\Queries\RecentActivityFromDatabase;
+use Hyprpay\Payments\Infrastructure\Events\RecordingEventDispatcher;
+use Hyprpay\Payments\Infrastructure\Events\RecordingPaymentEventListener;
+use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\CybersourceUnifiedCheckoutGateway;
+use Hyprpay\Payments\Infrastructure\Gateway\EventDispatchingGateway;
+use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
 use Illuminate\Database\Capsule\Manager as Capsule;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Schema\Blueprint;
@@ -318,3 +325,25 @@ it('records no payment for a refund, void or reversal and keeps a paid order pai
     'a void' => [PaymentStatus::Voided, 'PaymentVoided'],
     'a reversal' => [PaymentStatus::Reversed, 'AuthorizationReversed'],
 ]);
+
+it('marks an order paid from a CyberSource capture alone', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $http = (new FakeHttpClient)->queueJson(['id' => 'cap_1', 'status' => 'PENDING'], 201);
+    $events = new RecordingEventDispatcher;
+    $gateway = new EventDispatchingGateway(new CybersourceUnifiedCheckoutGateway(testCredentials(), $http), $events);
+
+    $listener = new RecordingPaymentEventListener($write);
+
+    $gateway->capture(new CaptureRequest(transactionId: 'auth_1', money: Money::minor(2500, 'USD'), orderReference: 'ORD-C'));
+
+    foreach ($events->dispatched() as $event) {
+        $listener->handle($event);
+    }
+
+    $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-C')->first();
+
+    expect($events->count())->toBe(1)
+        ->and($invoice?->paid_status)->toBe('paid')
+        ->and($invoice?->status)->toBe('captured')
+        ->and($connection->table('hyprpay_payments')->count())->toBe(1);
+});

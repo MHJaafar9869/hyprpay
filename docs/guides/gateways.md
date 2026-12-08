@@ -551,6 +551,13 @@ outcome plus the reusable TMS token — making no `/pts/v2/payments` call and no
 transaction-search lookup. A wallet result (Apple Pay / Google Pay) yields no reusable
 credential, flagged via `OrchestratedPaymentResult::$isWallet`.
 
+When you authorize first (`charge` with `capture: false`) and call `capture` later, CyberSource
+answers a capture it accepted with `PENDING`: the capture was submitted for settlement, and the
+settlement batch completes it without you. `capture` reports that answer as `Captured` with
+`success` `true`, so the capture alone marks the order paid. A capture whose outcome CyberSource
+did not give is still `Pending` with `outcomeUnknown` `true` (see **Undoing a request whose reply
+never arrived** below).
+
 For a lighter-weight, build-your-own card form there is also **Flex Microform**:
 `createMicroformSession` mints a Microform v2 capture context (`POST /microform/v2/sessions`)
 that configures only the secure card fields — the browser origins allowed to launch Microform
@@ -843,8 +850,10 @@ decline or a failure. These calls are covered:
 | Call | Result |
 |---|---|
 | `charge`, `capture`, `chargeStoredCredential`, `chargeWallet`, `creditPayment`, `incrementAuthorization` | `PaymentResult` |
+| `void`, `reverseAuthorization`, `voidCapture`, `voidCredit`, `voidRefund`, `timeoutVoid`, `timeoutReversal` | `PaymentResult` |
 | `refund`, `refundCapture` | `RefundResult` |
 | `pushFunds`, `pullFunds`, `refundPullFunds`, `reversePullFunds` | `FundsTransferResult` |
+| `createSubscription`, `activateSubscription` | not covered: they return a `SubscriptionResult`, so a call with no known outcome still throws. Read the subscription back (`getSubscription`, `listSubscriptions`) before you send it again |
 
 The result has `status` `Pending`, `success` `false` and `outcomeUnknown` `true`, and keeps any
 transaction id, reconciliation id and reason CyberSource did send. A call gets no outcome when:
@@ -857,15 +866,20 @@ transaction id, reconciliation id and reason CyberSource did send. A call gets n
   not be read before the timeout. A `500` or `502` that does carry a CyberSource status is read
   from that status;
 - CyberSource answered `SERVER_ERROR`, `SERVER_TIMEOUT`, `SERVICE_TIMEOUT` or `PROCESSOR_TIMEOUT`;
+- CyberSource answered that the request duplicates one it has already seen (`409`, or `400` with
+  the reason `DUPLICATE_REQUEST`), on any attempt. An earlier request under the same idempotency
+  key arrived, and that answer does not say what became of it. The earlier request may be an
+  automatic retry's first attempt (even one answered `503`), or your own earlier call whose answer
+  was lost and that you sent again under the same key. Any other `4xx` is still a refusal;
 - an automatic retry (below) failed after an earlier attempt may have reached CyberSource. A charge
   whose first attempt timed out and whose retries were refused, a charge answered `500` and then
   timed out or answered `503`, or a capture answered `504` and then `503`, is still reported as
-  unknown, not by its last attempt. So is a retry answered as a duplicate of the earlier attempt
-  (`409`, or `400` with the reason `DUPLICATE_REQUEST`); any other `4xx` is still a refusal.
+  unknown, not by its last attempt.
 
 The money may have moved, so hold the order, reconcile it, and do not let the payer pay again (or
-send the refund or transfer again) until you know. A connection that never opened (DNS failure,
-connection refused) on every attempt still throws, because nothing reached CyberSource.
+send the refund, transfer, void or reversal again) until you know. A connection that never opened
+(DNS failure, connection refused) on every attempt still throws, because nothing reached
+CyberSource.
 
 ```php
 $result = $cybersource->charge($request);
@@ -896,9 +910,22 @@ and is retried only when the connection provably never opened. Every other call,
 `POST`s that only read (a transaction search, a capture context or Microform session, a BIN lookup,
 and the 3-D Secure setup, enrolment and validation steps), is retried as usual.
 
-The same retry layer serves every gateway, so when its retries run out, every driver, not only
-CyberSource, now gets the earliest attempt that may have reached the gateway (a failure after the
-request was sent, or a `500`, `502` or `504` answer) instead of the last attempt's failure.
+The same retry layer serves every gateway, so two of its rules hold for every driver, not only
+CyberSource. When its retries run out, the driver gets the earliest attempt that may have reached
+the gateway (a failure after the request was sent, or a `500`, `502` or `504` answer) instead of
+the last attempt's failure. When a retry after such an attempt is answered as a duplicate (`409`,
+or `400` with the reason `DUPLICATE_REQUEST`), the driver gets that earlier attempt instead of the
+duplicate answer. What the driver does with it is its own: CyberSource reports it as an unknown
+outcome, as above, and another driver may throw it. A duplicate answer to the first attempt
+reaches the driver as is, and only CyberSource reads it as an unknown outcome.
+
+**Behaviour change: `GatewayRequestException::isRetryable()` is `false` for `500`, `502` and
+`504`.** It is `true` only for `408`, `429` and `503`, which say the gateway did not handle the
+request. It used to be `true` for `502` and `504` as well. After a `500`, `502` or `504` the
+request may have been processed, so an application that sends a call again whenever
+`isRetryable()` is `true` could charge, capture or refund twice. Reconcile such a call (by order
+reference, or with `timeoutVoid` or `timeoutReversal`) before you send it again. The automatic
+retries above do not read `isRetryable()` and are unchanged.
 
 Finally, `refreshPaymentStatus` asks CyberSource to re-check with the **processor**, for the
 alternative payment methods that settle asynchronously — unlike `getTransaction`, which reads
