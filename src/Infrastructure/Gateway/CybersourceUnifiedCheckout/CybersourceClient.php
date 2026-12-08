@@ -227,12 +227,22 @@ final readonly class CybersourceClient
     /**
      * Throws a GatewayRequestException carrying the context label when the
      * response reports a non-successful HTTP status.
+     *
+     * A 401 or 403 is CyberSource refusing the merchant's own credentials or permissions, so it
+     * is raised through {@see GatewayRequestException::merchantCredentialsRejected()}, whose
+     * message says so, rather than read as a fault in the request.
      */
     private function ensureOk(HttpResponse $response, string $context): void
     {
-        if ($response->failed()) {
-            throw GatewayRequestException::fromResponse($response, $context);
+        if ($response->ok()) {
+            return;
         }
+
+        $exception = GatewayRequestException::fromResponse($response, $context);
+
+        throw $exception->isMerchantCredentialFailure()
+            ? GatewayRequestException::merchantCredentialsRejected($response, $context)
+            : $exception;
     }
 
     /**
