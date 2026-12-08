@@ -34,6 +34,7 @@ use Hyprpay\Payments\Domain\ValueObject\BrowserDeviceData;
 use Hyprpay\Payments\Domain\ValueObject\CybersourceEci;
 use Hyprpay\Payments\Domain\ValueObject\HostedFieldsSession;
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\CybersourceUnifiedCheckoutGateway;
+use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\Payloads\ConsumerAuthentication;
 use Hyprpay\Payments\Infrastructure\Support\Value;
 use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Cache\LockProvider;
@@ -280,7 +281,9 @@ final readonly class HostedFieldsCheckout
      * stored as failed is not a success, whatever the gateway's own flag said.
      *
      * Each session may start only a limited number of enrollments, counted before the gateway is
-     * called, so a page cannot be used to run card after card through 3-D Secure.
+     * called, so a page cannot be used to run card after card through 3-D Secure. Each counted
+     * enrollment is indexed under its number, so the session's records can all be deleted once
+     * it is paid ({@see forgetPayerAuth()}).
      *
      * @param  string  $transientToken  Transient token Microform minted for the payer's card.
      * @param  string|null  $referenceId  Device data collection reference id from {@see setupPayerAuth()}.
@@ -300,8 +303,9 @@ final readonly class HostedFieldsCheckout
         ?string $deviceFingerprintId = null,
     ): PayerAuthResult {
         $gateway = $this->gateway($session);
+        $enrollment = $this->countEnrollment($session);
 
-        $this->countEnrollment($session);
+        $this->cache->put($this->payerAuthIndexKey($session, $enrollment), $this->payerAuthKey($session, $transientToken), $session->expiresAt);
 
         $result = $gateway->enrollPayerAuth(new PayerAuthEnrollRequest(
             transientToken: $transientToken,
@@ -387,8 +391,9 @@ final readonly class HostedFieldsCheckout
      * connection failure, leaves the answer unknown, and the outcome is pending with the outcome
      * unknown too. Settle a pending outcome before taking another payment, by looking it up with the
      * order reference or by a timeout void or reversal keyed on the session id. Once the outcome
-     * is stored, the 3-D Secure record of the card that paid is deleted, so its cryptogram is
-     * not kept past its one use.
+     * is stored, every 3-D Secure record the session holds is deleted, the card that paid and
+     * any other card it enrolled ({@see forgetPayerAuth()}), so no cryptogram is kept past the
+     * session's one charge.
      *
      * The charge runs on a driver that dispatches no events, so no listener can turn it into an
      * error. Once the outcome is stored, the checkout dispatches {@see PaymentCharged} (when the
@@ -521,6 +526,7 @@ final readonly class HostedFieldsCheckout
 
         $this->storeOutcome($session, $result, $answered, $unannounced);
         $this->cache->forget($this->payerAuthKey($session, $transientToken));
+        $this->forgetPayerAuth($session);
         $this->reportCharge($session, $result, $throwable);
         $this->announce($session, $result, $answered, $unannounced);
 
@@ -747,21 +753,50 @@ final readonly class HostedFieldsCheckout
     }
 
     /**
-     * Count one more 3-D Secure enrollment for the session, refusing it past the limit.
+     * Count one more 3-D Secure enrollment for the session, refusing it past the limit, and return its number.
      *
      * The counter is created with the session's expiry and then incremented atomically, so two
-     * enrollments sent at once cannot both slip under the limit.
+     * enrollments sent at once cannot both slip under the limit, and each gets a number of its own.
      *
      * @throws HostedFieldsException When the session has used up its enrollments.
      */
-    private function countEnrollment(HostedFieldsSession $session): void
+    private function countEnrollment(HostedFieldsSession $session): int
     {
         $key = $this->key($session, 'enrollments');
 
         $this->cache->add($key, 0, $session->expiresAt);
 
-        if (Value::int($this->cache->increment($key)) > $this->maxEnrollments) {
+        $enrollment = Value::int($this->cache->increment($key));
+
+        if ($enrollment > $this->maxEnrollments) {
             throw HostedFieldsException::because(HostedFieldsError::TooManyAttempts);
+        }
+
+        return $enrollment;
+    }
+
+    /**
+     * Delete every 3-D Secure record the session holds, and the index that lists them, once its outcome is stored.
+     *
+     * A session may enroll several cards before it pays with one of them, and each enrolled
+     * card's record carries its cryptogram. {@see enrollPayerAuth()} indexes each record under
+     * its enrollment's number, which the atomic counter hands out, so two enrollments sent at
+     * once never overwrite each other's entry. Every number up to the counter (at most the
+     * enrollment limit) is read, and its record and index entry are deleted.
+     */
+    private function forgetPayerAuth(HostedFieldsSession $session): void
+    {
+        $enrollments = min(Value::int($this->cache->get($this->key($session, 'enrollments'))), $this->maxEnrollments);
+
+        for ($enrollment = 1; $enrollment <= $enrollments; $enrollment++) {
+            $index = $this->payerAuthIndexKey($session, $enrollment);
+            $record = Value::nullableString($this->cache->get($index));
+
+            if (filled($record)) {
+                $this->cache->forget($record);
+            }
+
+            $this->cache->forget($index);
         }
     }
 
@@ -894,39 +929,71 @@ final readonly class HostedFieldsCheckout
     }
 
     /**
-     * Store the server's own 3-D Secure result for this session and transient token.
+     * Store the server's own 3-D Secure result for this session and transient token, unless the session is already paid.
      *
-     * The record holds the state {@see payerAuthState()} decided and every field of the result
-     * that the charge reads: the success flag, status and step-up URL the gateway's proof check
-     * looks at, the fingerprint of the transient token it was obtained for, the authentication
-     * transaction id, and the consumer-authentication block the charge's fields and commerce
-     * indicator are built from. The result's `accessToken` and `raw` properties are left out,
-     * since nothing after this step reads them. Only primitives are stored, so any cache
+     * The record holds the state {@see payerAuthState()} decided and only what a later step
+     * reads: the success flag and status the gateway's proof check looks at, the fingerprint of
+     * the transient token the result was obtained for, the authentication transaction id
+     * {@see validatePayerAuth()} finishes a challenge with, and the consumer-authentication
+     * fields the charge's fields and commerce indicator are built from
+     * ({@see proofFields()}). Nothing else is kept: not the result's `accessToken`, `stepUpUrl`
+     * or `raw` properties, nor the challenge fields of its consumer-authentication block
+     * (`accessToken`, `stepUpUrl`, `acsUrl`, `pareq`). Only primitives are stored, so any cache
      * serializer can hold the record, and {@see storedPayerAuth()} rebuilds the result from it.
      * The record expires with the session.
+     *
+     * Once the session has a pay outcome its records are deleted ({@see forgetPayerAuth()}), so
+     * an enrollment or validation that finishes after that, its gateway call having started
+     * before the charge, does not write its record back.
      *
      * @param  PayerAuthResult  $result  The result as stored ({@see asStored()}).
      */
     private function rememberPayerAuth(HostedFieldsSession $session, string $transientToken, string $state, PayerAuthResult $result): void
     {
+        if ($this->cache->has($this->key($session, 'outcome'))) {
+            return;
+        }
+
         $this->cache->put($this->payerAuthKey($session, $transientToken), [
             'state' => $state,
             'success' => $result->success,
             'status' => $result->status,
-            'stepUpUrl' => $result->stepUpUrl,
             'authenticationTransactionId' => $result->authenticationTransactionId,
-            'consumerAuthenticationInformation' => $result->consumerAuthenticationInformation,
+            'consumerAuthenticationInformation' => $this->proofFields($result),
             'transientTokenFingerprint' => $result->transientTokenFingerprint,
         ], $session->expiresAt);
     }
 
     /**
-     * Rebuild the 3-D Secure result a record holds, as the gateway returned it to this server.
+     * The consumer-authentication fields a charge reads from a 3-D Secure result, and no others.
+     *
+     * The fields the payment's own consumer-authentication block is built from, as
+     * {@see ConsumerAuthentication::fromResult()} returns them (`eci` and `specificationVersion`
+     * under their payment names, `eciRaw` and `paSpecificationVersion`, which it reads back
+     * unchanged), and the two the commerce indicator is read from, `indicator` and
+     * `ecommerceIndicator` ({@see ConsumerAuthentication::commerceIndicator()}).
+     *
+     * @return array<string, mixed>
+     */
+    private function proofFields(PayerAuthResult $result): array
+    {
+        $information = $result->consumerAuthenticationInformation;
+
+        return array_filter([
+            ...ConsumerAuthentication::fromResult($result),
+            'indicator' => $information['indicator'] ?? null,
+            'ecommerceIndicator' => $information['ecommerceIndicator'] ?? null,
+        ], filled(...));
+    }
+
+    /**
+     * Rebuild the 3-D Secure result a record holds, with the fields the charge reads.
      *
      * Every field {@see rememberPayerAuth()} kept is restored, the transient token fingerprint
      * included, so the gateway can check the result was obtained for the charge's own token.
-     * A field the record lacks is rebuilt as one that proves nothing (not a success, no
-     * fingerprint), which the gateway refuses before any call.
+     * Only an authenticated record is rebuilt, and it never carries a step-up URL. A field the
+     * record lacks is rebuilt as one that proves nothing (not a success, no fingerprint), which
+     * the gateway refuses before any call.
      *
      * @param  array<string, mixed>  $record  The card's stored 3-D Secure record.
      */
@@ -935,7 +1002,6 @@ final readonly class HostedFieldsCheckout
         return new PayerAuthResult(
             success: ($record['success'] ?? false) === true,
             status: Value::string($record['status'] ?? null),
-            stepUpUrl: Value::nullableString($record['stepUpUrl'] ?? null),
             authenticationTransactionId: Value::nullableString($record['authenticationTransactionId'] ?? null),
             consumerAuthenticationInformation: Value::array($record['consumerAuthenticationInformation'] ?? null),
             transientTokenFingerprint: Value::nullableString($record['transientTokenFingerprint'] ?? null),
@@ -1096,6 +1162,14 @@ final readonly class HostedFieldsCheckout
     private function payerAuthKey(HostedFieldsSession $session, string $transientToken): string
     {
         return $this->key($session, 'payer-auth:'.hash('sha256', $transientToken));
+    }
+
+    /**
+     * The cache key indexing the 3-D Secure record of one of the session's enrollments, by its number.
+     */
+    private function payerAuthIndexKey(HostedFieldsSession $session, int $enrollment): string
+    {
+        return $this->key($session, 'payer-auth-index:'.$enrollment);
     }
 
     /**

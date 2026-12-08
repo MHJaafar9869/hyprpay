@@ -346,7 +346,10 @@ pay. Send the same `bill_to` to enroll and pay.
   `requirePayerAuth` on (the default), paying without a successful result is refused with
   `payer_auth_required` or `payer_auth_failed`. Turn it off only when your CyberSource account
   does not run 3-D Secure; a card that was never enrolled is then charged with no 3-D Secure
-  data. The cryptogram of the card that paid is deleted once the outcome is stored.
+  data. The server keeps only the fields the charge reads from a result (never the access token
+  or step-up URL), and once the outcome is stored it deletes the result of every card the
+  session enrolled, not only the one that paid. An enrollment still in flight when the session
+  is paid does not store its result.
 - **Verified by the driver too.** The stored result is passed to the charge as
   `ChargeRequest::$payerAuthResult`, the verified path described under
   [3-D Secure (manual payer authentication)](#3-d-secure-manual-payer-authentication). The

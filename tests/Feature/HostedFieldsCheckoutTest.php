@@ -964,6 +964,105 @@ it('deletes the 3-D Secure record of the card that paid once the outcome is stor
         ->and($cache->has(hostedFieldsPayerAuthKey($card)))->toBeFalse();
 });
 
+it('deletes the 3-D Secure record of every card the session enrolled once the outcome is stored', function (): void {
+    $http = (new FakeHttpClient)
+        ->queueJson(frictionlessEnrollment())
+        ->queueJson(challengeEnrollment())
+        ->queueJson(frictionlessEnrollment())
+        ->queueJson(['id' => 'txn-17', 'status' => 'AUTHORIZED']);
+    $cache = new Repository(new ArrayStore);
+    $checkout = hostedFieldsCheckout($http, cache: $cache);
+    $session = hostedFieldsSession();
+    $cards = [fakeJwt(['jti' => 'card-1']), fakeJwt(['jti' => 'card-2']), fakeJwt(['jti' => 'card-3'])];
+
+    foreach ($cards as $card) {
+        $checkout->enrollPayerAuth($session, $card);
+    }
+
+    $heldBeforePaying = array_map(static fn (string $card): bool => $cache->has(hostedFieldsPayerAuthKey($card)), $cards);
+    $result = $checkout->pay($session, $cards[2]);
+
+    expect($heldBeforePaying)->toBe([true, true, true])
+        ->and($result->status)->toBe(PaymentStatus::Authorized)
+        ->and(array_map(static fn (string $card): bool => $cache->has(hostedFieldsPayerAuthKey($card)), $cards))->toBe([false, false, false])
+        ->and(array_map(static fn (int $enrollment): bool => $cache->has('hyprpay:hosted-fields:session-1:payer-auth-index:'.$enrollment), [1, 2, 3]))->toBe([false, false, false]);
+});
+
+it('keeps only the fields a later step reads in a stored 3-D Secure record', function (array $answer, string $state, array $fields): void {
+    $http = (new FakeHttpClient)->queueJson($answer);
+    $cache = new Repository(new ArrayStore);
+    $checkout = hostedFieldsCheckout($http, cache: $cache);
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $checkout->enrollPayerAuth(hostedFieldsSession(), $card);
+    $record = $cache->get(hostedFieldsPayerAuthKey($card));
+
+    expect(array_keys($record))->toBe(['state', 'success', 'status', 'authenticationTransactionId', 'consumerAuthenticationInformation', 'transientTokenFingerprint'])
+        ->and($record['state'])->toBe($state)
+        ->and($record['consumerAuthenticationInformation'])->toEqual($fields);
+})->with([
+    'a frictionless pass' => [
+        ['status' => 'AUTHENTICATION_SUCCESSFUL', 'consumerAuthenticationInformation' => [...frictionlessEnrollment()['consumerAuthenticationInformation'], 'pareq' => 'PAREQ', 'acsUrl' => 'https://acs.test/legacy', 'eci' => '05', 'indicator' => 'vbv']],
+        'authenticated',
+        [
+            'cavv' => 'SERVER-CAVV',
+            'eciRaw' => '05',
+            'xid' => 'SERVER-XID',
+            'paresStatus' => 'Y',
+            'veresEnrolled' => 'Y',
+            'authenticationTransactionId' => 'auth-1',
+            'directoryServerTransactionId' => 'ds-1',
+            'paSpecificationVersion' => '2.2.0',
+            'indicator' => 'vbv',
+            'ecommerceIndicator' => 'vbv',
+        ],
+    ],
+    'a challenge' => [
+        challengeEnrollment(),
+        'challenge',
+        ['veresEnrolled' => 'Y', 'authenticationTransactionId' => 'auth-2'],
+    ],
+]);
+
+it('does not write back the 3-D Secure record of an enrollment that finishes after the session was paid', function (): void {
+    $checkout = null;
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+    $answers = (new FakeHttpClient)->queueJson(['id' => 'txn-18', 'status' => 'AUTHORIZED']);
+    $http = new class(function () use (&$checkout, $session): void {
+        $checkout->pay($session, fakeJwt(['jti' => 'card-2']));
+    }, $answers) implements HttpClient
+    {
+        /**
+         * @param  Closure(): void  $whileEnrolling  Runs while the enrollment call is in flight.
+         */
+        public function __construct(private readonly Closure $whileEnrolling, private readonly FakeHttpClient $answers) {}
+
+        /**
+         * Pay the session while the enrollment is in flight, then answer it with a frictionless pass.
+         */
+        public function send(HttpRequest $request): HttpResponse
+        {
+            if (! str_ends_with($request->url, '/risk/v1/authentications')) {
+                return $this->answers->send($request);
+            }
+
+            ($this->whileEnrolling)();
+
+            return new HttpResponse(201, (string) json_encode(frictionlessEnrollment()));
+        }
+    };
+    $cache = new Repository(new ArrayStore);
+    $checkout = hostedFieldsCheckout($http, cache: $cache);
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $enrolled = $checkout->enrollPayerAuth($session, $card);
+
+    expect($enrolled->success)->toBeTrue()
+        ->and($cache->has('hyprpay:hosted-fields:session-1:outcome'))->toBeTrue()
+        ->and($cache->has(hostedFieldsPayerAuthKey($card)))->toBeFalse()
+        ->and($cache->has('hyprpay:hosted-fields:session-1:payer-auth-index:1'))->toBeFalse();
+});
+
 it('pays on the same checkout after a refusal raised while holding the pay lock', function (): void {
     $http = (new FakeHttpClient)->queueJson(frictionlessEnrollment())->queueJson(['id' => 'txn-9', 'status' => 'AUTHORIZED']);
     $checkout = hostedFieldsCheckout($http);
