@@ -32,7 +32,7 @@ php artisan vendor:publish --tag=gateway-config
 ```
 
 A self-contained, multi-gateway payment SDK for PHP. One clean interface, a factory
-that resolves the right driver, and a swappable HTTP transport — with eleven gateways
+that resolves the right driver, and a swappable HTTP transport. Eleven gateways are
 built in: **CyberSource Unified Checkout**, **Fawry**, **Paymob**, **PayLink**,
 **PayTabs**, **PayPal**, **Mastercard Payment Gateway Services**, **Authorize.Net**,
 **Airwallex**, **Tamara**, and **Geidea**.

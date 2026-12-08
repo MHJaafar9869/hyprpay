@@ -489,6 +489,10 @@ the call before anything is sent. Every payment needs an `orderReference`, and a
 as exact two-decimal major units, so a currency or amount that cannot be written without rounding is
 refused.
 
+Every Geidea call that moves money (pay, saved-card pay, Apple Pay, capture, cancel, void and
+refund) is sent once and never retried, because Geidea takes no idempotency key. An answer that never
+came reads as pending: confirm with `getTransaction()` before you retry.
+
 `chargeCard()` is a Geidea-only method on `GeideaGateway`, for a card the merchant keys in
 (optionally as a mail or telephone order). It is not on `PaymentGatewayInterface`, and the factory
 returns a decorator when events or logging are on, so build `GeideaGateway` directly to call it.
