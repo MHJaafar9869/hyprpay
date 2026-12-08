@@ -134,6 +134,10 @@ final readonly class PaymentActivityRecord
      * it never marks an order paid. Nor does a webhook whose signature did not verify, which
      * reports `success` false.
      *
+     * The package's database store reads it only from a charge or a capture. A verified webhook
+     * reporting a payment Authorized or Captured is paid here, but the store records that money
+     * from the charge or capture the webhook reports, never from the webhook itself.
+     *
      * A hold that is still under review counts as paid. CyberSource answers an authorization that
      * Decision Manager held for review with `AUTHORIZED_PENDING_REVIEW`, which the driver maps to
      * Authorized with `success` true: the funds are held, but the review may still reject the

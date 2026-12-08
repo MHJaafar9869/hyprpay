@@ -71,7 +71,7 @@ it('never sends a timeout void or reversal under the key of the transfer it undo
     $gateway->timeoutReversal(new TimeoutVoidRequest(merchantTransactionId: 'mtid-1'));
     $gateway->timeoutVoid(new TimeoutVoidRequest(merchantTransactionId: 'mtid-1', idempotencyKey: 'own-key'));
 
-    expect(idempotencyKeysSent($http))->toBe(['mtid-1', 'timeout-void:mtid-1', 'timeout-reversal:mtid-1', 'own-key']);
+    expect(idempotencyKeysSent($http))->toBe(['push-funds:mtid-1', 'timeout-void:mtid-1', 'timeout-reversal:mtid-1', 'own-key']);
 });
 
 it('never sends a pull refund or reversal under the key of the pull it undoes', function (): void {
@@ -83,7 +83,31 @@ it('never sends a pull refund or reversal under the key of the pull it undoes', 
     $gateway->reversePullFunds('aft_1', 'TRANSFER-1');
     $gateway->refundPullFunds('aft_1', 'TRANSFER-1', 'own-key');
 
-    expect(idempotencyKeysSent($http))->toBe(['TRANSFER-1', 'refund-pull-funds:TRANSFER-1', 'reverse-pull-funds:TRANSFER-1', 'own-key']);
+    expect(idempotencyKeysSent($http))->toBe(['pull-funds:TRANSFER-1', 'refund-pull-funds:aft_1', 'reverse-pull-funds:aft_1', 'own-key']);
+});
+
+it('never sends a pull, a push and a charge on one order under the same key', function (): void {
+    $http = new FakeHttpClient;
+    $gateway = cybersourceWith($http);
+
+    $gateway->pullFunds(new PullFundsRequest(money: Money::minor(1000, 'USD'), cardNumber: '4111111111111111', orderReference: 'ORD-1'));
+    $gateway->pushFunds(new PushFundsRequest(money: Money::minor(1000, 'USD'), cardNumber: '4111111111111111', orderReference: 'ORD-1'));
+    $gateway->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(1000, 'USD'), orderReference: 'ORD-1'));
+    $gateway->pushFunds(new PushFundsRequest(money: Money::minor(1000, 'USD'), cardNumber: '4111111111111111', orderReference: 'ORD-1', idempotencyKey: 'own-key'));
+
+    expect(idempotencyKeysSent($http))->toBe(['pull-funds:ORD-1', 'push-funds:ORD-1', 'ORD-1', 'own-key']);
+});
+
+it('refunds and reverses two pulls on one order under keys of their own', function (): void {
+    $http = new FakeHttpClient;
+    $gateway = cybersourceWith($http);
+
+    $gateway->refundPullFunds('aft_1', 'ORD-1');
+    $gateway->refundPullFunds('aft_2', 'ORD-1');
+    $gateway->reversePullFunds('aft_1', 'ORD-1');
+    $gateway->reversePullFunds('aft_2', 'ORD-1');
+
+    expect(idempotencyKeysSent($http))->toBe(['refund-pull-funds:aft_1', 'refund-pull-funds:aft_2', 'reverse-pull-funds:aft_1', 'reverse-pull-funds:aft_2']);
 });
 
 it('never sends a credit under the key of the charge on the same order', function (): void {
