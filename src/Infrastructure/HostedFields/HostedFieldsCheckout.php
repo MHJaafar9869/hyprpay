@@ -22,6 +22,7 @@ use Hyprpay\Payments\Domain\Event\PaymentCharged;
 use Hyprpay\Payments\Domain\Event\PaymentEvent;
 use Hyprpay\Payments\Domain\Exception\GatewayRequestException;
 use Hyprpay\Payments\Domain\Exception\HostedFieldsException;
+use Hyprpay\Payments\Domain\Exception\PaymentVerificationException;
 use Hyprpay\Payments\Domain\Exception\UnsupportedOperationException;
 use Hyprpay\Payments\Domain\Result\CheckoutSession;
 use Hyprpay\Payments\Domain\Result\IssuedHostedFieldsSession;
@@ -55,8 +56,9 @@ use Throwable;
  *
  *  - The only 3-D Secure proof a charge carries is the result this server itself received from
  *    CyberSource during enrollment or validation, stored per session and per transient token
- *    (keyed by a SHA-256 hash of the whole token). A result earned with one card never counts
- *    for another, and cryptogram fields posted by the browser are never read.
+ *    (keyed by a SHA-256 hash of the whole token) and sent as {@see ChargeRequest::$payerAuthResult},
+ *    whose fingerprint the gateway checks against the charge's token. A result earned with one
+ *    card never counts for another, and cryptogram fields posted by the browser are never read.
  *  - {@see pay()} runs at most once per session. It holds a cache lock while charging, uses the
  *    session id as the gateway idempotency key, and stores the outcome so a retry replays it
  *    instead of charging again. An outcome that is lost on the way back is stored and reported
@@ -118,23 +120,6 @@ final readonly class HostedFieldsCheckout
      * The CyberSource status of an enrollment that asks the payer for a challenge.
      */
     private const STATUS_CHALLENGE = 'PENDING_AUTHENTICATION';
-
-    /**
-     * CyberSource 3-D Secure result fields carried into the charge, keyed by the charge field
-     * they fill and valued by the result field they are read from. The ECI and the commerce
-     * indicator are handled separately.
-     */
-    private const CHARGE_AUTHENTICATION_FIELDS = [
-        'cavv' => 'cavv',
-        'xid' => 'xid',
-        'ucafAuthenticationData' => 'ucafAuthenticationData',
-        'ucafCollectionIndicator' => 'ucafCollectionIndicator',
-        'paresStatus' => 'paresStatus',
-        'veresEnrolled' => 'veresEnrolled',
-        'directoryServerTransactionId' => 'directoryServerTransactionId',
-        'paSpecificationVersion' => 'specificationVersion',
-        'authenticationTransactionId' => 'authenticationTransactionId',
-    ];
 
     /**
      * @param  PaymentGatewayFactory  $gateways  Builds the drivers the payment runs on.
@@ -298,10 +283,11 @@ final readonly class HostedFieldsCheckout
         ));
 
         $state = $this->payerAuthState($result, challengeAllowed: true);
+        $stored = $this->asStored($result, $state, null);
 
-        $this->rememberPayerAuth($session, $transientToken, $state, $result, null);
+        $this->rememberPayerAuth($session, $transientToken, $state, $stored);
 
-        return $this->asStored($result, $state);
+        return $stored;
     }
 
     /**
@@ -331,10 +317,11 @@ final readonly class HostedFieldsCheckout
         ));
 
         $state = $this->payerAuthState($result, challengeAllowed: false);
+        $stored = $this->asStored($result, $state, $authenticationTransactionId);
 
-        $this->rememberPayerAuth($session, $transientToken, $state, $result, $authenticationTransactionId);
+        $this->rememberPayerAuth($session, $transientToken, $state, $stored);
 
-        return $this->asStored($result, $state);
+        return $stored;
     }
 
     /**
@@ -349,10 +336,13 @@ final readonly class HostedFieldsCheckout
      * refused. The outcome is kept until the session expires and for at least a day.
      *
      * The 3-D Secure proof is only the result stored for this transient token (see
-     * {@see enrollPayerAuth()} and {@see validatePayerAuth()}). With
+     * {@see enrollPayerAuth()} and {@see validatePayerAuth()}), sent as
+     * {@see ChargeRequest::$payerAuthResult}: the gateway checks it was obtained for this token
+     * and builds the charge's consumer-authentication fields and commerce indicator from it. With
      * {@see HostedFieldsSession::$requirePayerAuth} on, a charge without a successful stored
-     * result is refused; with it off, a card that was never enrolled is charged without 3-D Secure,
-     * but one whose authentication failed or is still mid-challenge is still refused.
+     * result is refused; with it off, a card that was never enrolled is charged without 3-D Secure
+     * and with no proof, but one whose authentication failed or is still mid-challenge is still
+     * refused.
      *
      * The charge is sent with the session id as the idempotency key and merchant transaction id.
      * When the gateway refuses the request outright (HTTP 401, 403, 404, 422, or a 400 other than
@@ -407,7 +397,12 @@ final readonly class HostedFieldsCheckout
      * surfacing as an error the payer would retry. Only a refusal from the allowlist in
      * {@see refused()} proves nothing was charged.
      *
-     * @throws HostedFieldsException When the session has expired, or the 3-D Secure proof is missing or failed.
+     * The one exception is a {@see PaymentVerificationException}: the gateway raises it before
+     * any HTTP call when the stored 3-D Secure result is not proof for this transient token
+     * (see {@see ChargeRequest::$payerAuthResult}). Nothing was sent, so no outcome is stored and
+     * the session stays payable; the charge is refused as needing 3-D Secure again.
+     *
+     * @throws HostedFieldsException When the session has expired, or the 3-D Secure proof is missing, failed, or refused by the gateway.
      */
     private function charge(
         HostedFieldsSession $session,
@@ -425,17 +420,18 @@ final readonly class HostedFieldsCheckout
             capture: $session->capture,
             orderReference: $session->reference,
             billTo: $billTo,
-            consumerAuthentication: Value::array($proof['fields'] ?? null),
-            commerceIndicator: Value::nullableString($proof['commerceIndicator'] ?? null),
             deviceFingerprintId: $deviceFingerprintId,
             idempotencyKey: $session->id,
             merchantTransactionId: $session->id,
+            payerAuthResult: $proof,
         );
 
         $throwable = null;
 
         try {
             $result = $gateway->charge($request);
+        } catch (PaymentVerificationException) {
+            throw HostedFieldsException::because(HostedFieldsError::PayerAuthRequired);
         } catch (Throwable $throwable) {
             $result = $this->unansweredCharge($throwable);
         }
@@ -656,23 +652,24 @@ final readonly class HostedFieldsCheckout
     }
 
     /**
-     * The stored 3-D Secure proof for this transient token, as charge fields and a commerce indicator.
+     * The stored 3-D Secure result for this transient token, to send as the charge's proof.
      *
-     * @return array<string, mixed> `fields` and `commerceIndicator`, or empty to charge without 3-D Secure.
+     * Only a result stored as authenticated is returned. Without a stored result, a session that
+     * does not require 3-D Secure is charged with no proof (null).
      *
      * @throws HostedFieldsException When the proof is required and missing, still mid-challenge, or failed.
      */
-    private function payerAuthProof(HostedFieldsSession $session, string $transientToken): array
+    private function payerAuthProof(HostedFieldsSession $session, string $transientToken): ?PayerAuthResult
     {
         $record = $this->payerAuthRecord($session, $transientToken);
 
         return match ($record['state'] ?? null) {
-            self::PAYER_AUTH_AUTHENTICATED => $record,
+            self::PAYER_AUTH_AUTHENTICATED => $this->storedPayerAuth($record),
             self::PAYER_AUTH_CHALLENGE => throw HostedFieldsException::because(HostedFieldsError::PayerAuthRequired, 'Finish the 3-D Secure challenge and validate it before paying.'),
             self::PAYER_AUTH_FAILED => throw HostedFieldsException::because(HostedFieldsError::PayerAuthFailed),
             default => $session->requirePayerAuth
                 ? throw HostedFieldsException::because(HostedFieldsError::PayerAuthRequired)
-                : [],
+                : null,
         };
     }
 
@@ -746,18 +743,27 @@ final readonly class HostedFieldsCheckout
     }
 
     /**
-     * The result as the server stored it, so the caller is told what {@see pay()} will accept.
+     * The result as the server stores it, so the caller is told what {@see pay()} will accept.
      *
-     * Returned unchanged when the gateway's own reading agrees with the stored state. Otherwise
-     * it is rebuilt to match: a result stored as failed is not a success, and the step-up URL and
-     * access token are kept only for a challenge the server will validate.
+     * Returned unchanged when the gateway's own reading agrees with the stored state and the
+     * result names its authentication transaction id. Otherwise it is rebuilt to match: a result
+     * stored as failed is not a success, the step-up URL and access token are kept only for a
+     * challenge the server will validate, and a validation answer that omits the authentication
+     * transaction id gets the one from enrollment, in its consumer-authentication block too, so
+     * the charge still ties to that authentication. The fingerprint of the transient token the
+     * gateway recorded is kept either way, so the result stays proof for that token alone.
+     *
+     * @param  string|null  $fallbackTransactionId  Authentication transaction id to use when the result carries none.
      */
-    private function asStored(PayerAuthResult $result, string $state): PayerAuthResult
+    private function asStored(PayerAuthResult $result, string $state, ?string $fallbackTransactionId): PayerAuthResult
     {
         $success = $state !== self::PAYER_AUTH_FAILED;
         $challenge = $state === self::PAYER_AUTH_CHALLENGE;
+        $authenticationTransactionId = $result->authenticationTransactionId ?? $fallbackTransactionId;
 
-        if ($result->success === $success && $result->requiresChallenge() === $challenge) {
+        if ($result->success === $success
+            && $result->requiresChallenge() === $challenge
+            && $result->authenticationTransactionId === $authenticationTransactionId) {
             return $result;
         }
 
@@ -766,56 +772,60 @@ final readonly class HostedFieldsCheckout
             status: $result->status,
             stepUpUrl: $challenge ? $result->stepUpUrl : null,
             accessToken: $challenge ? $result->accessToken : null,
-            authenticationTransactionId: $result->authenticationTransactionId,
-            consumerAuthenticationInformation: $result->consumerAuthenticationInformation,
+            authenticationTransactionId: $authenticationTransactionId,
+            consumerAuthenticationInformation: [...$result->consumerAuthenticationInformation, 'authenticationTransactionId' => $authenticationTransactionId],
             raw: $result->raw,
+            transientTokenFingerprint: $result->transientTokenFingerprint,
         );
     }
 
     /**
      * Store the server's own 3-D Secure result for this session and transient token.
      *
-     * Only what the charge needs is kept: the state, the authentication transaction id, the
-     * cryptogram fields mapped to their charge names, and the commerce indicator. A validation
-     * answer that omits the authentication transaction id keeps the one from enrollment. The
-     * record expires with the session.
+     * The record holds the state {@see payerAuthState()} decided and every field of the result
+     * that the charge reads: the success flag, status and step-up URL the gateway's proof check
+     * looks at, the fingerprint of the transient token it was obtained for, the authentication
+     * transaction id, and the consumer-authentication block the charge's fields and commerce
+     * indicator are built from. The result's `accessToken` and `raw` properties are left out,
+     * since nothing after this step reads them. Only primitives are stored, so any cache
+     * serializer can hold the record, and {@see storedPayerAuth()} rebuilds the result from it.
+     * The record expires with the session.
      *
-     * @param  string|null  $fallbackTransactionId  Authentication transaction id to keep when the result carries none.
+     * @param  PayerAuthResult  $result  The result as stored ({@see asStored()}).
      */
-    private function rememberPayerAuth(
-        HostedFieldsSession $session,
-        string $transientToken,
-        string $state,
-        PayerAuthResult $result,
-        ?string $fallbackTransactionId,
-    ): void {
-        $authenticationTransactionId = $result->authenticationTransactionId ?? $fallbackTransactionId;
-        $information = [...$result->consumerAuthenticationInformation, 'authenticationTransactionId' => $authenticationTransactionId];
-
+    private function rememberPayerAuth(HostedFieldsSession $session, string $transientToken, string $state, PayerAuthResult $result): void
+    {
         $this->cache->put($this->payerAuthKey($session, $transientToken), [
             'state' => $state,
-            'authenticationTransactionId' => $authenticationTransactionId,
-            'fields' => $this->chargeAuthenticationFields($information),
-            'commerceIndicator' => Value::nullableString($information['ecommerceIndicator'] ?? $information['indicator'] ?? null),
+            'success' => $result->success,
+            'status' => $result->status,
+            'stepUpUrl' => $result->stepUpUrl,
+            'authenticationTransactionId' => $result->authenticationTransactionId,
+            'consumerAuthenticationInformation' => $result->consumerAuthenticationInformation,
+            'transientTokenFingerprint' => $result->transientTokenFingerprint,
         ], $session->expiresAt);
     }
 
     /**
-     * Map a CyberSource 3-D Secure result to the `consumerAuthenticationInformation` a charge sends.
+     * Rebuild the 3-D Secure result a record holds, as the gateway returned it to this server.
      *
-     * @param  array<string, mixed>  $information  The result's consumerAuthenticationInformation block.
-     * @return array<string, string>
+     * Every field {@see rememberPayerAuth()} kept is restored, the transient token fingerprint
+     * included, so the gateway can check the result was obtained for the charge's own token.
+     * A field the record lacks is rebuilt as one that proves nothing (not a success, no
+     * fingerprint), which the gateway refuses before any call.
+     *
+     * @param  array<string, mixed>  $record  The card's stored 3-D Secure record.
      */
-    private function chargeAuthenticationFields(array $information): array
+    private function storedPayerAuth(array $record): PayerAuthResult
     {
-        $fields = array_map(
-            static fn (string $source): ?string => Value::nullableString($information[$source] ?? null),
-            self::CHARGE_AUTHENTICATION_FIELDS,
+        return new PayerAuthResult(
+            success: ($record['success'] ?? false) === true,
+            status: Value::string($record['status'] ?? null),
+            stepUpUrl: Value::nullableString($record['stepUpUrl'] ?? null),
+            authenticationTransactionId: Value::nullableString($record['authenticationTransactionId'] ?? null),
+            consumerAuthenticationInformation: Value::array($record['consumerAuthenticationInformation'] ?? null),
+            transientTokenFingerprint: Value::nullableString($record['transientTokenFingerprint'] ?? null),
         );
-
-        $fields['eciRaw'] = CybersourceEci::fromConsumerAuthentication($information)?->value;
-
-        return array_filter($fields, filled(...));
     }
 
     /**

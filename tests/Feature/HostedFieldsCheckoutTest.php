@@ -348,6 +348,54 @@ it('does not let one session use the 3-D Secure result of another', function ():
         ->and(chargeCount($http))->toBe(0);
 });
 
+it('keeps the token fingerprint in the stored 3-D Secure result, so the charge accepts it as proof', function (array $answers, bool $challenge): void {
+    $http = new FakeHttpClient;
+
+    foreach ([...$answers, ['id' => 'txn-1', 'status' => 'AUTHORIZED']] as $answer) {
+        $http->queueJson($answer);
+    }
+
+    $cache = new Repository(new ArrayStore);
+    $checkout = hostedFieldsCheckout($http, cache: $cache);
+    $session = hostedFieldsSession();
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $checkout->enrollPayerAuth($session, $card);
+    $validated = $challenge ? $checkout->validatePayerAuth($session, $card) : null;
+    $stored = $cache->get(hostedFieldsPayerAuthKey($card));
+    $result = $checkout->pay($session, $card);
+
+    expect($stored['transientTokenFingerprint'])->toBe(PayerAuthResult::fingerprint($card))
+        ->and($validated?->isFor($card) ?? true)->toBeTrue()
+        ->and($result->status)->toBe(PaymentStatus::Authorized)
+        ->and(chargeCount($http))->toBe(1)
+        ->and(lastChargeBody($http)['consumerAuthenticationInformation']['eciRaw'])->toBe('05');
+})->with([
+    'a frictionless pass' => [[frictionlessEnrollment()], false],
+    'a validated challenge whose answer names no authentication id' => [[challengeEnrollment(), ['status' => 'AUTHENTICATION_SUCCESSFUL', 'consumerAuthenticationInformation' => ['cavv' => 'C', 'eciRaw' => '05']]], true],
+]);
+
+it('refuses a stored 3-D Secure result obtained for another card before any charge is sent, and keeps the session payable', function (): void {
+    $http = (new FakeHttpClient)->queueJson(frictionlessEnrollment())->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+    $cache = new Repository(new ArrayStore);
+    $checkout = hostedFieldsCheckout($http, cache: $cache);
+    $session = hostedFieldsSession();
+    $card = fakeJwt(['jti' => 'card-1']);
+    $other = fakeJwt(['jti' => 'card-2']);
+
+    $checkout->enrollPayerAuth($session, $card);
+    $cache->put(hostedFieldsPayerAuthKey($other), $cache->get(hostedFieldsPayerAuthKey($card)), 600);
+
+    $refused = hostedFieldsError(fn (): PaymentResult => $checkout->pay($session, $other));
+    $chargesAfterRefusal = chargeCount($http);
+    $paid = $checkout->pay($session, $card);
+
+    expect($refused)->toBe(HostedFieldsError::PayerAuthRequired)
+        ->and($chargesAfterRefusal)->toBe(0)
+        ->and($paid->status)->toBe(PaymentStatus::Authorized)
+        ->and(chargeCount($http))->toBe(1);
+});
+
 it('finishes a challenge with the authentication id the server enrolled, then charges with the validated result', function (): void {
     $http = (new FakeHttpClient)
         ->queueJson(challengeEnrollment())
