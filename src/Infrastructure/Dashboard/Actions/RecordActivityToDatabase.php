@@ -23,7 +23,7 @@ use Throwable;
  * on, and stays null otherwise.
  *
  * - `payment_attempts` is the activity log the dashboard reads: one row for every record, whatever
- *   it reports.
+ *   it reports, except a repeated charge outcome (see the last paragraph but one).
  * - `payments` is the money ledger: one row per authorization or sale, keyed by gateway and the
  *   gateway's transaction id for that authorization or sale ({@see postToLedger()}).
  * - `invoices` is the order, keyed by gateway and order reference: its latest status, its amount,

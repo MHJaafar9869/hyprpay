@@ -451,18 +451,18 @@ it('records one captured payment for a capture recorded before its authorization
     expect(dbLedger($connection))->toBe(['auth_1 captured 10000']);
 });
 
-it('leaves the payment as it was when the same event is recorded again', function (string $operation, PaymentStatus $status, string $transactionId, ?string $reference, ?int $amount, string $ledger): void {
+it('leaves the payment as it was when the same event is recorded again', function (string $operation, PaymentStatus $status, string $transactionId, ?string $reference, ?int $amount, string $ledger, int $attempts): void {
     [$write, , $connection] = databaseActivityStore();
     $write->record(dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000));
     $write->record(dbLedgerRecord($operation, $status, $transactionId, $reference, $amount));
     $write->record(dbLedgerRecord($operation, $status, $transactionId, $reference, $amount));
 
     expect(dbLedger($connection))->toBe([$ledger])
-        ->and($connection->table('hyprpay_payment_attempts')->count())->toBe(3);
+        ->and($connection->table('hyprpay_payment_attempts')->count())->toBe($attempts);
 })->with([
-    'a charge' => ['PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000, 'auth_1 authorized 10000'],
-    'a capture' => ['PaymentCaptured', PaymentStatus::Captured, 'cap_1', 'auth_1', 6000, 'auth_1 captured 6000'],
-    'a void' => ['PaymentVoided', PaymentStatus::Voided, 'void_1', 'auth_1', null, 'auth_1 voided 10000'],
+    'a charge' => ['PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000, 'auth_1 authorized 10000', 1],
+    'a capture' => ['PaymentCaptured', PaymentStatus::Captured, 'cap_1', 'auth_1', 6000, 'auth_1 captured 6000', 3],
+    'a void' => ['PaymentVoided', PaymentStatus::Voided, 'void_1', 'auth_1', null, 'auth_1 voided 10000', 3],
 ]);
 
 it('adds up partial captures a driver answers with the id of the hold they capture', function (): void {
@@ -616,6 +616,6 @@ it('records a repeated charge outcome once, but every other repeated record', fu
     'a charge with a transaction id' => [fn (): PaymentActivityRecord => dbRecord('t1', 'ORD-1', PaymentStatus::Captured, 'PaymentCharged'), 1, 1],
     'a charge known only by its merchant transaction id' => [fn (): PaymentActivityRecord => PaymentActivityRecord::make('PaymentCharged', GatewayName::CybersourceUnifiedCheckout, PaymentStatus::Pending, false, 'ORD-1', null, 'session-1', null, '2026-08-24T00:00:00+00:00'), 1, 0],
     'a charge with neither id' => [fn (): PaymentActivityRecord => PaymentActivityRecord::make('PaymentCharged', GatewayName::CybersourceUnifiedCheckout, PaymentStatus::Declined, false, 'ORD-1', null, null, null, '2026-08-24T00:00:00+00:00'), 2, 0],
-    'a capture' => [fn (): PaymentActivityRecord => dbRecord('c1', 'ORD-1', PaymentStatus::Captured, 'PaymentCaptured'), 2, 2],
-    'a webhook' => [fn (): PaymentActivityRecord => dbRecord('w1', null, PaymentStatus::Captured, 'WebhookReceived'), 2, 2],
+    'a capture' => [fn (): PaymentActivityRecord => dbRecord('c1', 'ORD-1', PaymentStatus::Captured, 'PaymentCaptured'), 2, 1],
+    'a webhook' => [fn (): PaymentActivityRecord => dbRecord('w1', null, PaymentStatus::Captured, 'WebhookReceived'), 2, 0],
 ]);
