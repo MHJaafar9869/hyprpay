@@ -358,27 +358,19 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      *
      * The status is resolved from the response with a Refunded success fallback;
      * success, refund id, reason code, and message are derived from that status
-     * and the response body.
+     * and the response body ({@see toRefundResult()}).
+     *
+     * A refund whose outcome CyberSource did not give comes back pending with
+     * `outcomeUnknown` set rather than failed (see {@see settleRefund()}).
      */
     public function refund(RefundRequest $request): RefundResult
     {
-        $response = $this->client->post(
+        return $this->settleRefund(fn (): array => $this->client->post(
             CybersourceEndpoint::Refunds->path($request->transactionId),
             RefundPayload::build($request),
             'refund',
             $request->idempotencyKey,
-        );
-
-        $status = $this->resolveStatus($response, PaymentStatus::Refunded);
-
-        return new RefundResult(
-            success: $status->isSuccessful(),
-            status: $status,
-            refundId: $this->transactionId($response),
-            code: $this->reasonCode($response),
-            message: $this->message($response),
-            raw: $response,
-        );
+        ), 'refund');
     }
 
     /**
@@ -423,15 +415,18 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * instead would place a second hold and withhold the funds twice. The request carries the
      * amount to *add*, not the new total. This is a CyberSource-specific operation, outside the
      * shared {@see PaymentGatewayInterface}.
+     *
+     * An increment whose outcome CyberSource did not give comes back pending with
+     * `outcomeUnknown` set rather than failed (see {@see settle()}).
      */
     public function incrementAuthorization(IncrementAuthorizationRequest $request): PaymentResult
     {
-        return $this->toPaymentResult($this->client->patch(
+        return $this->settle(fn (): array => $this->client->patch(
             CybersourceEndpoint::Payment->path($request->transactionId),
             IncrementAuthPayload::build($request),
             'increment authorization',
             $request->idempotencyKey ?? $request->orderReference,
-        ));
+        ), 'increment authorization');
     }
 
     /**
@@ -466,27 +461,19 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * Needed when authorization and capture were requested separately: the refund then belongs to
      * the capture, and {@see refund()} — which addresses the payment id — cannot reach it.
      *
+     * A refund whose outcome CyberSource did not give comes back pending with
+     * `outcomeUnknown` set rather than failed (see {@see settleRefund()}).
+     *
      * @param  RefundRequest  $request  Refund inputs whose `transactionId` is the **capture** id.
      */
     public function refundCapture(RefundRequest $request): RefundResult
     {
-        $response = $this->client->post(
+        return $this->settleRefund(fn (): array => $this->client->post(
             CybersourceEndpoint::CaptureRefunds->path($request->transactionId),
             RefundPayload::build($request),
             'refund capture',
             $request->idempotencyKey,
-        );
-
-        $status = $this->resolveStatus($response, PaymentStatus::Refunded);
-
-        return new RefundResult(
-            success: $status->isSuccessful(),
-            status: $status,
-            refundId: $this->transactionId($response),
-            code: $this->reasonCode($response),
-            message: $this->message($response),
-            raw: $response,
-        );
+        ), 'refund capture');
     }
 
     /**
@@ -1262,15 +1249,18 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * declined by the issuer. Needs the Payouts entitlement, which is separate from the Payments
      * product. This is a CyberSource-specific operation, outside the shared
      * {@see PaymentGatewayInterface}.
+     *
+     * A push whose outcome CyberSource did not give comes back pending with `outcomeUnknown` set
+     * rather than failed (see {@see settleTransfer()}).
      */
     public function pushFunds(PushFundsRequest $request): FundsTransferResult
     {
-        return $this->toFundsTransferResult($this->client->post(
+        return $this->settleTransfer(fn (): array => $this->client->post(
             CybersourceEndpoint::PushFundsTransfer->path(),
             FundsTransferPayload::push($request),
             'push funds transfer',
             $request->idempotencyKey ?? $request->merchantTransactionId ?? $request->orderReference,
-        ));
+        ), 'push funds transfer');
     }
 
     /**
@@ -1283,15 +1273,18 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      *
      * Pair it with {@see pushFunds()} carrying the same business application id, so the networks see
      * one coherent transfer rather than an unrelated debit and credit.
+     *
+     * A pull whose outcome CyberSource did not give comes back pending with `outcomeUnknown` set
+     * rather than failed (see {@see settleTransfer()}).
      */
     public function pullFunds(PullFundsRequest $request): FundsTransferResult
     {
-        return $this->toFundsTransferResult($this->client->post(
+        return $this->settleTransfer(fn (): array => $this->client->post(
             CybersourceEndpoint::PullFundsTransfer->path(),
             FundsTransferPayload::pull($request),
             'pull funds transfer',
             $request->idempotencyKey ?? $request->merchantTransactionId ?? $request->orderReference,
-        ));
+        ), 'pull funds transfer');
     }
 
     /**
@@ -1301,18 +1294,21 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * followed by a push that declined leaves the sender out of pocket and the recipient unpaid,
      * and the pull has to be given back rather than the push retried.
      *
+     * A refund whose outcome CyberSource did not give comes back pending with `outcomeUnknown` set
+     * rather than failed (see {@see settleTransfer()}).
+     *
      * @param  string  $transferId  Identifier of the pull to refund.
      * @param  string|null  $orderReference  Merchant reference for reconciliation.
      * @param  string|null  $idempotencyKey  So a retried refund does not return the money twice.
      */
     public function refundPullFunds(string $transferId, ?string $orderReference = null, ?string $idempotencyKey = null): FundsTransferResult
     {
-        return $this->toFundsTransferResult($this->client->post(
+        return $this->settleTransfer(fn (): array => $this->client->post(
             CybersourceEndpoint::PullFundsRefund->path($transferId),
             ['clientReferenceInformation' => ClientReference::block($orderReference, null, $transferId)],
             'refund pull funds',
             $idempotencyKey ?? $orderReference,
-        ));
+        ), 'refund pull funds');
     }
 
     /**
@@ -1322,18 +1318,21 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * releases the hold outright, while a refund is a second money movement the sender sees
      * separately on their statement.
      *
+     * A reversal whose outcome CyberSource did not give comes back pending with `outcomeUnknown`
+     * set rather than failed (see {@see settleTransfer()}).
+     *
      * @param  string  $transferId  Identifier of the pull to reverse.
      * @param  string|null  $orderReference  Merchant reference for reconciliation.
      * @param  string|null  $idempotencyKey  So a retried reversal is not applied twice.
      */
     public function reversePullFunds(string $transferId, ?string $orderReference = null, ?string $idempotencyKey = null): FundsTransferResult
     {
-        return $this->toFundsTransferResult($this->client->post(
+        return $this->settleTransfer(fn (): array => $this->client->post(
             CybersourceEndpoint::PullFundsReversal->path($transferId),
             ['clientReferenceInformation' => ClientReference::block($orderReference, null, $transferId)],
             'reverse pull funds',
             $idempotencyKey ?? $orderReference,
-        ));
+        ), 'reverse pull funds');
     }
 
     /**
@@ -2026,17 +2025,102 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      */
     private function settle(Closure $call, string $context, ?PaymentStatus $successStatus = null): PaymentResult
     {
+        return $this->settleWith(
+            $call,
+            fn (array $response): PaymentResult => $this->toPaymentResult($response, $successStatus),
+            fn (array $response): PaymentResult => $this->unknownOutcomeResult($context, $response),
+        );
+    }
+
+    /**
+     * Sends a refund and maps its answer, holding one with no known outcome as pending.
+     *
+     * The refund counterpart of {@see settle()}: a refund CyberSource gave no outcome for comes
+     * back as a pending {@see RefundResult} with `outcomeUnknown` set, carrying the same id, code
+     * and message as {@see unknownOutcomeResult()}.
+     *
+     * @param  Closure(): array<string, mixed>  $call  Sends the request and returns the decoded CyberSource answer.
+     * @param  string  $context  Operation label used in the message of an unknown outcome.
+     */
+    private function settleRefund(Closure $call, string $context): RefundResult
+    {
+        return $this->settleWith(
+            $call,
+            $this->toRefundResult(...),
+            function (array $response) use ($context): RefundResult {
+                $unknown = $this->unknownOutcomeResult($context, $response);
+
+                return new RefundResult(
+                    success: false,
+                    status: $unknown->status,
+                    refundId: $unknown->transactionId,
+                    code: $unknown->code,
+                    message: $unknown->message,
+                    raw: $unknown->raw,
+                    outcomeUnknown: true,
+                );
+            },
+        );
+    }
+
+    /**
+     * Sends one leg of a funds transfer and maps its answer, holding one with no known outcome as pending.
+     *
+     * The funds-transfer counterpart of {@see settle()}: a leg CyberSource gave no outcome for
+     * comes back as a pending {@see FundsTransferResult} with `outcomeUnknown` set, carrying the
+     * same id, code and message as {@see unknownOutcomeResult()} and any reconciliation id sent.
+     *
+     * @param  Closure(): array<string, mixed>  $call  Sends the request and returns the decoded CyberSource answer.
+     * @param  string  $context  Operation label used in the message of an unknown outcome.
+     */
+    private function settleTransfer(Closure $call, string $context): FundsTransferResult
+    {
+        return $this->settleWith(
+            $call,
+            $this->toFundsTransferResult(...),
+            function (array $response) use ($context): FundsTransferResult {
+                $unknown = $this->unknownOutcomeResult($context, $response);
+
+                return new FundsTransferResult(
+                    success: false,
+                    status: $unknown->status,
+                    transferId: $unknown->transactionId,
+                    reconciliationId: Value::nullableString($response['reconciliationId'] ?? null),
+                    code: $unknown->code,
+                    message: $unknown->message,
+                    raw: $unknown->raw,
+                    outcomeUnknown: true,
+                );
+            },
+        );
+    }
+
+    /**
+     * Sends a call that moves money and maps its answer with the mapper that fits it.
+     *
+     * The answer goes to `$unknown` when CyberSource gave no outcome: the call threw a failure
+     * {@see UnknownOutcome::inFailure()} reads as unknown (with the error body, or an empty array
+     * when no answer arrived), or it answered with a body {@see UnknownOutcome::inResponse()}
+     * reads as unknown. Any other answer goes to `$map`, and any other failure propagates.
+     *
+     * @template TResult
+     *
+     * @param  Closure(): array<string, mixed>  $call  Sends the request and returns the decoded CyberSource answer.
+     * @param  Closure(array<string, mixed>): TResult  $map  Maps an answer that carries an outcome.
+     * @param  Closure(array<string, mixed>): TResult  $unknown  Builds the result for a call with no known outcome.
+     * @return TResult
+     */
+    private function settleWith(Closure $call, Closure $map, Closure $unknown): mixed
+    {
         try {
             $response = $call();
         } catch (Throwable $throwable) {
             return UnknownOutcome::inFailure($throwable)
-                ? $this->unknownOutcomeResult($context, $throwable instanceof GatewayRequestException ? $throwable->response : [])
+                ? $unknown($throwable instanceof GatewayRequestException ? $throwable->response : [])
                 : throw $throwable;
         }
 
-        return UnknownOutcome::inResponse($response)
-            ? $this->unknownOutcomeResult($context, $response)
-            : $this->toPaymentResult($response, $successStatus);
+        return UnknownOutcome::inResponse($response) ? $unknown($response) : $map($response);
     }
 
     /**
@@ -2081,6 +2165,28 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             success: $status->isSuccessful(),
             status: $status,
             transactionId: $this->transactionId($response),
+            code: $this->reasonCode($response),
+            message: $this->message($response),
+            raw: $response,
+        );
+    }
+
+    /**
+     * Maps a CyberSource refund JSON response into a RefundResult DTO.
+     *
+     * The status is resolved with a Refunded success fallback; success, refund id, reason code,
+     * and message are derived from that status and the response body.
+     *
+     * @param  array<string, mixed>  $response  Decoded CyberSource refund response body.
+     */
+    private function toRefundResult(array $response): RefundResult
+    {
+        $status = $this->resolveStatus($response, PaymentStatus::Refunded);
+
+        return new RefundResult(
+            success: $status->isSuccessful(),
+            status: $status,
+            refundId: $this->transactionId($response),
             code: $this->reasonCode($response),
             message: $this->message($response),
             raw: $response,

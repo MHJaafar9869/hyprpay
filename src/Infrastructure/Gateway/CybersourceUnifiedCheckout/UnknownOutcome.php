@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout;
 
 use Hyprpay\Payments\Domain\Exception\GatewayRequestException;
+use Hyprpay\Payments\Domain\Result\FundsTransferResult;
 use Hyprpay\Payments\Domain\Result\PaymentResult;
+use Hyprpay\Payments\Domain\Result\RefundResult;
 use Hyprpay\Payments\Infrastructure\Http\TransportFailure;
 use Hyprpay\Payments\Infrastructure\Support\Value;
 use Throwable;
@@ -16,8 +18,8 @@ use Throwable;
  * A call that moves money can end in three ways: it was processed, it was refused, or nobody
  * can say. The third is not a refusal. The request may have reached the processor and been
  * approved after the answer was lost, so reporting it as failed invites the payer to pay again
- * and be charged twice. The gateway maps it to a pending {@see PaymentResult} with
- * `outcomeUnknown` set instead.
+ * and be charged twice. The gateway maps it to a pending {@see PaymentResult},
+ * {@see RefundResult} or {@see FundsTransferResult} with `outcomeUnknown` set instead.
  *
  * The outcome is unknown when:
  *  - the answer was lost: the transport failed after the request may have left this server

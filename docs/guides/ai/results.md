@@ -28,6 +28,24 @@ No public methods.
 | `$code` | `?string` | `null` | Gateway response/status code |
 | `$message` | `?string` | `null` | Human-readable gateway response message |
 | `$raw` | `array<string,mixed>` | `[]` | Raw gateway response payload |
+| `$outcomeUnknown` | `bool` | `false` | True when the gateway gave no outcome for the refund (same cases as `PaymentResult::$outcomeUnknown`), so it may still have been processed. The status is then `Pending` and `success` is `false`: reconcile before treating it as failed or sending it again |
+
+No public methods.
+
+## FundsTransferResult
+`Hyprpay\Payments\Domain\Result\FundsTransferResult`: one leg of a funds transfer, a push (OCT) or a pull (AFT), or a refund or reversal of a pull.
+
+| field | type | default | meaning |
+|---|---|---|---|
+| `$success` | `bool` | required | Whether this leg succeeded |
+| `$status` | `PaymentStatus` | required | Normalised status for the leg |
+| `$transferId` | `?string` | `null` | Gateway identifier for this leg, used to refund or reverse it |
+| `$reconciliationId` | `?string` | `null` | Processor reconciliation reference, echoed back for support and settlement |
+| `$code` | `?string` | `null` | Gateway response/status code |
+| `$message` | `?string` | `null` | Human-readable gateway response message |
+| `$approvalCode` | `?string` | `null` | Issuer approval code, when the transfer was approved |
+| `$raw` | `array<string,mixed>` | `[]` | Raw gateway response payload |
+| `$outcomeUnknown` | `bool` | `false` | True when the gateway gave no outcome for the leg (same cases as `PaymentResult::$outcomeUnknown`), so it may still have been processed. The status is then `Pending` and `success` is `false`: reconcile before treating it as failed, sending it again, or reversing its pair |
 
 No public methods.
 

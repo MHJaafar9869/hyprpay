@@ -11,6 +11,10 @@ use GuzzleHttp\Psr7\Response as Psr7Response;
 use Hyprpay\Payments\Domain\Command\CaptureRequest;
 use Hyprpay\Payments\Domain\Command\ChargeRequest;
 use Hyprpay\Payments\Domain\Command\CreditRequest;
+use Hyprpay\Payments\Domain\Command\IncrementAuthorizationRequest;
+use Hyprpay\Payments\Domain\Command\PullFundsRequest;
+use Hyprpay\Payments\Domain\Command\PushFundsRequest;
+use Hyprpay\Payments\Domain\Command\RefundRequest;
 use Hyprpay\Payments\Domain\Command\StoredCredentialChargeRequest;
 use Hyprpay\Payments\Domain\Command\WalletChargeRequest;
 use Hyprpay\Payments\Domain\Contract\HttpClient;
@@ -19,7 +23,9 @@ use Hyprpay\Payments\Domain\Enum\WalletType;
 use Hyprpay\Payments\Domain\Exception\GatewayRequestException;
 use Hyprpay\Payments\Domain\Http\HttpRequest;
 use Hyprpay\Payments\Domain\Http\HttpResponse;
+use Hyprpay\Payments\Domain\Result\FundsTransferResult;
 use Hyprpay\Payments\Domain\Result\PaymentResult;
+use Hyprpay\Payments\Domain\Result\RefundResult;
 use Hyprpay\Payments\Domain\ValueObject\EncryptedWalletToken;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\CybersourceUnifiedCheckoutGateway;
@@ -95,6 +101,41 @@ function unknownOutcomeMoneyCalls(): array
         'stored credential' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): PaymentResult => $gateway->chargeStoredCredential(new StoredCredentialChargeRequest(paymentInstrumentId: 'pi_1', money: $money, orderReference: 'ORD-1'))],
         'wallet' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): PaymentResult => $gateway->chargeWallet(new WalletChargeRequest(token: new EncryptedWalletToken('{"data":"x"}'), wallet: WalletType::ApplePay, money: $money, orderReference: 'ORD-1'))],
         'credit' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): PaymentResult => $gateway->creditPayment(new CreditRequest(money: $money, paymentInstrumentId: 'pi_1', orderReference: 'ORD-1'))],
+        'increment authorization' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): PaymentResult => $gateway->incrementAuthorization(new IncrementAuthorizationRequest(transactionId: 'auth_1', additionalAmount: $money, orderReference: 'ORD-1'))],
+    ];
+}
+
+/**
+ * Every CyberSource call that returns money and maps its answer to a RefundResult or a
+ * FundsTransferResult, each of which carries `status`, `success` and `outcomeUnknown`.
+ *
+ * @return array<string, array{Closure(CybersourceUnifiedCheckoutGateway): (RefundResult|FundsTransferResult)}>
+ */
+function unknownOutcomeRefundAndTransferCalls(): array
+{
+    $money = Money::minor(2500, 'USD');
+
+    return [
+        'refund' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): RefundResult => $gateway->refund(new RefundRequest(transactionId: 'pay_1', money: $money, idempotencyKey: 'rf-1'))],
+        'refund capture' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): RefundResult => $gateway->refundCapture(new RefundRequest(transactionId: 'cap_1', money: $money, idempotencyKey: 'rf-1'))],
+        'push funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): FundsTransferResult => $gateway->pushFunds(new PushFundsRequest(money: $money, cardNumber: '4111111111111111', orderReference: 'ORD-1'))],
+        'pull funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): FundsTransferResult => $gateway->pullFunds(new PullFundsRequest(money: $money, cardNumber: '4111111111111111', orderReference: 'ORD-1'))],
+        'refund pull funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): FundsTransferResult => $gateway->refundPullFunds('aft_1', 'ORD-1')],
+        'reverse pull funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): FundsTransferResult => $gateway->reversePullFunds('aft_1', 'ORD-1')],
+    ];
+}
+
+/**
+ * The ways CyberSource can leave a call without an outcome, each as the client that produces it.
+ *
+ * @return array<string, array{Closure(): HttpClient}>
+ */
+function unknownOutcomeAnswers(): array
+{
+    return [
+        'a 504' => [static fn (): HttpClient => (new FakeHttpClient)->queueBody('<html>Gateway Timeout</html>', 504)],
+        'a lost answer' => [static fn (): HttpClient => unknownOutcomeThrowingClient(unknownOutcomeReadTimeout())],
+        'a processor timeout' => [static fn (): HttpClient => (new FakeHttpClient)->queueJson(['id' => '7000000000000000002', 'status' => 'DECLINED', 'errorInformation' => ['reason' => 'PROCESSOR_TIMEOUT']], 201)],
     ];
 }
 
@@ -297,4 +338,37 @@ it('holds a charge as pending when a PSR-18 client of another kind loses the ans
 
     expect($result->status)->toBe(PaymentStatus::Pending)
         ->and($result->outcomeUnknown)->toBeTrue();
+});
+
+it('holds a refund or funds transfer CyberSource gave no outcome for as pending', function (Closure $call, Closure $client): void {
+    $result = $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $client()));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->success)->toBeFalse()
+        ->and($result->outcomeUnknown)->toBeTrue()
+        ->and($result->message)->toContain('may still have been processed');
+})->with(unknownOutcomeRefundAndTransferCalls())->with(unknownOutcomeAnswers());
+
+it('still fails a refund or funds transfer whose connection never opened', function (Closure $call): void {
+    $http = unknownOutcomeThrowingClient(unknownOutcomeConnectionRefused());
+
+    expect(fn (): mixed => $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $http)))
+        ->toThrow(ConnectionException::class);
+})->with(unknownOutcomeRefundAndTransferCalls());
+
+it('keeps the ids CyberSource sent on a funds transfer with no outcome', function (): void {
+    $http = (new FakeHttpClient)->queueJson([
+        'id' => 'oct_9',
+        'reconciliationId' => 'recon_9',
+        'status' => 'SERVER_ERROR',
+        'reason' => 'SERVICE_TIMEOUT',
+    ], 502);
+
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->pushFunds(new PushFundsRequest(money: Money::minor(2500, 'USD'), cardNumber: '4111111111111111'));
+
+    expect($result->outcomeUnknown)->toBeTrue()
+        ->and($result->transferId)->toBe('oct_9')
+        ->and($result->reconciliationId)->toBe('recon_9')
+        ->and($result->code)->toBe('SERVICE_TIMEOUT');
 });
