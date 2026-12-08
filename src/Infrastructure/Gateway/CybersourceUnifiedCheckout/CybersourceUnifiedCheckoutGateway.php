@@ -427,7 +427,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     public function incrementAuthorization(IncrementAuthorizationRequest $request): PaymentResult
     {
         return $this->toPaymentResult($this->client->patch(
-            CybersourceEndpoint::Payments->path().'/'.$request->transactionId,
+            CybersourceEndpoint::Payment->path($request->transactionId),
             IncrementAuthPayload::build($request),
             'increment authorization',
             $request->idempotencyKey ?? $request->orderReference,

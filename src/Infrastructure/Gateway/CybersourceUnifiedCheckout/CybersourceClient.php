@@ -10,6 +10,7 @@ use Hyprpay\Payments\Domain\Http\HttpRequest;
 use Hyprpay\Payments\Domain\Http\HttpResponse;
 use Hyprpay\Payments\Domain\ValueObject\GatewayCredentials;
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\Concerns\SignsCybersourceRequests;
+use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\Enums\CybersourceEndpoint;
 use JsonException;
 
 /**
@@ -189,10 +190,7 @@ final readonly class CybersourceClient
      * header. CyberSource does not require this header to be part of the signed
      * header set, so it is attached after signing.
      *
-     * A POST or PATCH sent without an idempotency key is marked not replayable: CyberSource
-     * has nothing to deduplicate it by, so a retry after a lost answer or a 5xx could repeat
-     * a charge, a capture or a refund. GET, PUT and DELETE are idempotent by definition, and
-     * a keyed write is deduplicated by CyberSource, so both stay replayable.
+     * Whether the request may be sent again is decided by {@see replayable()}.
      *
      * @param  string|null  $payload  Raw request body, or null for bodyless (GET/DELETE) requests.
      * @param  string|null  $idempotencyKey  Optional idempotency key for safe retries.
@@ -220,8 +218,29 @@ final readonly class CybersourceClient
             $url,
             $headers,
             $payload,
-            replayable: filled($idempotencyKey) || ! in_array($method, ['POST', 'PATCH'], true),
+            replayable: $this->replayable($method, $path, $idempotencyKey),
         ));
+    }
+
+    /**
+     * Whether a transport decorator may send the request again after it may have reached CyberSource.
+     *
+     * Only a POST or PATCH to an endpoint that moves money ({@see CybersourceEndpoint::movesMoney()})
+     * and that carries no idempotency key is not replayable: CyberSource has nothing to deduplicate
+     * it by, so a retry after a lost answer or a 5xx could repeat a charge, a capture or a refund.
+     * A keyed call is deduplicated by CyberSource. GET, PUT and DELETE are idempotent by
+     * definition. A POST that only reads (a transaction search, a capture context, a BIN lookup,
+     * a 3-D Secure step) moves nothing, so retrying it is safe.
+     *
+     * @param  string  $method  HTTP verb of the request.
+     * @param  string  $path  Request path, with or without a query string.
+     * @param  string|null  $idempotencyKey  Idempotency key the request carries, if any.
+     */
+    private function replayable(string $method, string $path, ?string $idempotencyKey): bool
+    {
+        return filled($idempotencyKey)
+            || ! in_array($method, ['POST', 'PATCH'], true)
+            || ! CybersourceEndpoint::movesMoneyAt($path);
     }
 
     /**

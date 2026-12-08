@@ -22,9 +22,10 @@ return [
     | Applies to every gateway. Transient failures (HTTP 408/429/5xx and
     | connection timeouts) are retried with exponential backoff, which is safe
     | because requests are deterministic and carry idempotency keys. A driver can
-    | mark a call that has no key as not replayable (CyberSource does so for every
-    | POST or PATCH sent without one): it is then retried only when the connection
-    | provably never opened. Set retries to 0 to disable.
+    | mark a call that has no key as not replayable (CyberSource does so for a
+    | POST or PATCH that moves money, such as a charge, capture or refund, sent
+    | without one): it is then retried only when the connection provably never
+    | opened. Set retries to 0 to disable.
     | Enable logging to record request/response metadata (never headers or
     | bodies) through the application's PSR-3 logger.
     |
