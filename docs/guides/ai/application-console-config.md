@@ -141,8 +141,9 @@ All `env()` reads. Every key below.
 | Key | Env var | Default | Meaning |
 |---|---|---|---|
 | `hosted_fields.secret` | `GATEWAY_HOSTED_FIELDS_SECRET` | `null` | Secret the HS256 client-token key is derived from. Empty: the application key (`app.key`) is used. |
-| `hosted_fields.ttl` | `GATEWAY_HOSTED_FIELDS_TTL` | `1800` | Seconds a session and its client token stay valid. |
-| `hosted_fields.cache` | `GATEWAY_HOSTED_FIELDS_CACHE_STORE` | `null` | Cache store for 3-D Secure results, pay outcomes, pay locks and the origins with live sessions. Must be shared and support atomic locks. `null`: default store. |
+| `hosted_fields.ttl` | `GATEWAY_HOSTED_FIELDS_TTL` | `1800` | Seconds a session and its client token stay valid. At most `86400`; larger values are cut to it. |
+| `hosted_fields.max_enrollments` | `GATEWAY_HOSTED_FIELDS_MAX_ENROLLMENTS` | `5` | 3-D Secure enrollments one session may start; the next is refused with `too_many_attempts`. |
+| `hosted_fields.cache` | `GATEWAY_HOSTED_FIELDS_CACHE_STORE` | `null` | Cache store for 3-D Secure results, pay outcomes, pay locks and the origins with live sessions. Must be shared and support atomic locks. `null`: default store. The pay lock is held for `http.timeout` x (`http.retries` + 1), plus the retry backoff and 30 seconds. |
 | `hosted_fields.routes.enabled` | `GATEWAY_HOSTED_FIELDS_ROUTES` | `false` | Mount the browser routes (`context`, `payer-auth/setup`, `payer-auth/enroll`, `payer-auth/validate`, `pay`, plus `OPTIONS` for CORS). |
 | `hosted_fields.routes.prefix` | `GATEWAY_HOSTED_FIELDS_PREFIX` | `hyprpay/hosted-fields` | URL prefix of the routes. Keep it out of the app's own `config/cors.php` paths. |
 | `hosted_fields.routes.middleware` | none | `['throttle:60,1']` | Host middleware run before `AuthenticateHostedFieldsSession`. Never the `web` group (sessions and CSRF). |
