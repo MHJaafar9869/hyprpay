@@ -797,8 +797,10 @@ decline or a failure. These calls are covered:
 | Call | Result |
 |---|---|
 | `charge`, `capture`, `chargeStoredCredential`, `chargeWallet`, `creditPayment`, `incrementAuthorization` | `PaymentResult` |
+| `void`, `reverseAuthorization`, `voidCapture`, `voidCredit`, `voidRefund`, `timeoutVoid`, `timeoutReversal` | `PaymentResult` |
 | `refund`, `refundCapture` | `RefundResult` |
 | `pushFunds`, `pullFunds`, `refundPullFunds`, `reversePullFunds` | `FundsTransferResult` |
+| `createSubscription`, `activateSubscription` | not covered: they return a `SubscriptionResult`, so a call with no known outcome still throws. Read the subscription back (`getSubscription`, `listSubscriptions`) before you send it again |
 
 The result has `status` `Pending`, `success` `false` and `outcomeUnknown` `true`, and keeps any
 transaction id, reconciliation id and reason CyberSource did send. A call gets no outcome when:
@@ -822,8 +824,9 @@ transaction id, reconciliation id and reason CyberSource did send. A call gets n
   unknown, not by its last attempt.
 
 The money may have moved, so hold the order, reconcile it, and do not let the payer pay again (or
-send the refund or transfer again) until you know. A connection that never opened (DNS failure,
-connection refused) on every attempt still throws, because nothing reached CyberSource.
+send the refund, transfer, void or reversal again) until you know. A connection that never opened
+(DNS failure, connection refused) on every attempt still throws, because nothing reached
+CyberSource.
 
 ```php
 $result = $cybersource->charge($request);
