@@ -23,8 +23,6 @@ use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaAmount;
  */
 final class ApplePayPayload
 {
-    private const AMOUNT_PLACEHOLDER = '__GEIDEA_EXACT_AMOUNT__';
-
     private const CARDHOLDER_PLACEHOLDER = '/';
 
     private const PAYMENT_DATA_TYPE = '3DSecure';
@@ -47,7 +45,8 @@ final class ApplePayPayload
 
     /**
      * The `walletData` string, in the field order of Geidea's sample, with the amount spliced in as the
-     * exact decimal text so it never takes a float's spelling.
+     * exact decimal text so it never takes a float's spelling. Only the `transactionAmount` key is spliced, so
+     * a wallet field that happens to hold the stand-in text stays a string.
      */
     private static function walletData(DecryptedWalletToken $token, GeideaAmount $amount): string
     {
@@ -55,7 +54,7 @@ final class ApplePayPayload
             'applicationPrimaryAccountNumber' => $token->number,
             'applicationExpirationDate' => substr($token->expiryYear, -2).str_pad($token->expiryMonth, 2, '0', STR_PAD_LEFT),
             'currencyCode' => $amount->currencyCode(),
-            'transactionAmount' => self::AMOUNT_PLACEHOLDER,
+            'transactionAmount' => $amount->jsonToken(),
             'cardholderName' => self::CARDHOLDER_PLACEHOLDER,
             'paymentDataType' => self::PAYMENT_DATA_TYPE,
             'paymentData' => array_filter([
@@ -65,10 +64,6 @@ final class ApplePayPayload
             'network' => $token->cardType,
         ], filled(...));
 
-        return str_replace(
-            '"'.self::AMOUNT_PLACEHOLDER.'"',
-            $amount->decimal(),
-            (string) json_encode($fields, JSON_UNESCAPED_SLASHES),
-        );
+        return GeideaAmount::spliceInto((string) json_encode($fields, JSON_UNESCAPED_SLASHES));
     }
 }

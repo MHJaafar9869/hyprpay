@@ -28,6 +28,7 @@ use Hyprpay\Payments\Domain\ValueObject\GatewayCredentials;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaAgreementType;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaEndpoint;
+use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaInitiatedBy;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaPaymentOperation;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaAgreement;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaCard;
@@ -40,7 +41,6 @@ use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaSignature;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\UnsupportedGeideaAmount;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\RetryingHttpClient;
-use InvalidArgumentException;
 
 /**
  * Obviously fake credentials for the Egyptian platform: public key as merchant id, API password as secret.
@@ -171,6 +171,35 @@ it('keeps payer text that looks like the amount placeholder a string and the bod
 it('refuses an unknown agreement type in the checkout options array', function (): void {
     GeideaCheckoutOptions::fromArray(['agreement_id' => 'agr-1', 'agreement_type' => 'monthly']);
 })->throws(InvalidArgumentException::class, "Unknown Geidea agreement type 'monthly'");
+
+it('reads an agreement type, operation and initiator given as an enum case, a known string or nothing', function (array $options, GeideaAgreementType $type, ?GeideaPaymentOperation $operation, ?GeideaInitiatedBy $initiatedBy): void {
+    $parsed = GeideaCheckoutOptions::fromArray(['agreement_id' => 'agr-1'] + $options);
+
+    expect($parsed->agreement?->type)->toBe($type)
+        ->and($parsed->operation)->toBe($operation)
+        ->and($parsed->initiatedBy)->toBe($initiatedBy);
+})->with([
+    'enum cases' => [['agreement_type' => GeideaAgreementType::Recurring, 'operation' => GeideaPaymentOperation::PreAuthorize, 'initiated_by' => GeideaInitiatedBy::Moto], GeideaAgreementType::Recurring, GeideaPaymentOperation::PreAuthorize, GeideaInitiatedBy::Moto],
+    'known strings' => [['agreement_type' => 'recurring', 'operation' => 'PreAuthorize', 'initiated_by' => 'Merchant'], GeideaAgreementType::Recurring, GeideaPaymentOperation::PreAuthorize, GeideaInitiatedBy::Merchant],
+    'null' => [['agreement_type' => null, 'operation' => null, 'initiated_by' => null], GeideaAgreementType::Unscheduled, null, null],
+    'empty strings' => [['agreement_type' => '', 'operation' => '', 'initiated_by' => ''], GeideaAgreementType::Unscheduled, null, null],
+    'absent' => [[], GeideaAgreementType::Unscheduled, null, null],
+]);
+
+it('refuses a present checkout option that is not a case of its enum', function (string $key, mixed $value): void {
+    expect(fn (): GeideaCheckoutOptions => GeideaCheckoutOptions::fromArray(['agreement_id' => 'agr-1', $key => $value]))
+        ->toThrow(InvalidArgumentException::class, 'Unknown Geidea');
+})->with([
+    'agreement type array' => ['agreement_type', ['RECURRING']],
+    'agreement type int' => ['agreement_type', 1],
+    'agreement type of another enum' => ['agreement_type', GeideaPaymentOperation::Pay],
+    'operation unknown' => ['operation', 'Refund'],
+    'operation array' => ['operation', ['Pay']],
+    'operation int' => ['operation', 0],
+    'initiator unknown' => ['initiated_by', 'Robot'],
+    'initiator array' => ['initiated_by', ['Merchant']],
+    'initiator int' => ['initiated_by', 5],
+]);
 
 it('sends the same bytes for the same request, so a retry is identical', function (): void {
     $send = function (): string {
@@ -508,6 +537,28 @@ it('charges a decrypted Apple Pay token with the exact amount in the wallet data
         ->and($wallet['paymentData'])->toBe(['onlinePaymentCryptogram' => 'test-cryptogram', 'eciIndicator' => '05'])
         ->and(json_encode($result->raw))->not->toContain('test-cryptogram');
 });
+
+it('keeps a wallet field that holds the amount stand-in text a string, with the amount still exact', function (string $standIn): void {
+    $http = (new FakeHttpClient)
+        ->queueJson(geideaSessionAnswer())
+        ->queueJson(geideaOrderAnswer());
+
+    geideaGateway($http)->chargeWallet(new WalletChargeRequest(
+        token: new DecryptedWalletToken(number: '4111111111111111', cryptogram: 'x","transactionAmount":"'.$standIn, expiryMonth: '07', expiryYear: '2030', eci: '05', cardType: $standIn),
+        wallet: WalletType::ApplePay,
+        money: Money::minor(12345, 'EGP'),
+        orderReference: 'ORDER-1',
+    ));
+
+    $walletData = geideaBody($http, 1)['walletData'];
+    $wallet = json_decode($walletData, true);
+
+    expect(json_validate($walletData))->toBeTrue()
+        ->and($walletData)->toContain('"transactionAmount":123.45,')
+        ->and($wallet['transactionAmount'])->toBe(123.45)
+        ->and($wallet['network'])->toBe($standIn)
+        ->and($wallet['paymentData']['onlinePaymentCryptogram'])->toBe('x","transactionAmount":"'.$standIn);
+})->with(['the old stand-in' => '__GEIDEA_EXACT_AMOUNT__', 'the amount token' => '__GEIDEA_AMOUNT_123.45__']);
 
 it('refuses an encrypted wallet token or a wallet other than Apple Pay, before sending anything', function (): void {
     $http = new FakeHttpClient;

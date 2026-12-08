@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hyprpay\Payments\Infrastructure\Gateway\Geidea;
 
+use BackedEnum;
 use Hyprpay\Payments\Domain\Command\CheckoutOptions;
 use Hyprpay\Payments\Domain\Command\CheckoutSessionRequest;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaAgreementType;
@@ -62,12 +63,12 @@ final readonly class GeideaCheckoutOptions implements CheckoutOptions
 
         return new self(
             callbackUrl: Value::nullableString($options['callback_url'] ?? null),
-            operation: GeideaPaymentOperation::tryFrom(Value::string($options['operation'] ?? null)),
-            initiatedBy: GeideaInitiatedBy::tryFrom(Value::string($options['initiated_by'] ?? null)),
+            operation: self::enumOption(GeideaPaymentOperation::class, 'operation', $options['operation'] ?? null),
+            initiatedBy: self::enumOption(GeideaInitiatedBy::class, 'initiator', $options['initiated_by'] ?? null),
             tokenId: Value::nullableString($options['token_id'] ?? null),
             agreement: blank($agreementId) ? null : new GeideaAgreement(
                 $agreementId,
-                self::agreementType(Value::nullableString($options['agreement_type'] ?? null)),
+                self::enumOption(GeideaAgreementType::class, 'agreement type', $options['agreement_type'] ?? null) ?? GeideaAgreementType::Unscheduled,
             ),
             merchantName: Value::nullableString($options['merchant_name'] ?? null),
             hiddenWallets: array_values(array_map(Value::string(...), is_array($options['hidden_wallets'] ?? null) ? $options['hidden_wallets'] : [])),
@@ -76,18 +77,51 @@ final readonly class GeideaCheckoutOptions implements CheckoutOptions
     }
 
     /**
-     * The agreement type named by an option, unscheduled when none is named.
+     * The enum case an option names, or null when the option is absent.
      *
-     * @throws InvalidArgumentException When a type is named that is not a Geidea agreement type.
+     * An instance of the enum is taken as it is. A string is matched to a case ignoring letter case. Absent,
+     * null and an empty string name nothing. Any other value is refused rather than read as absent, so a
+     * wrong type or a misspelt name can never silently become a default.
+     *
+     * @template T of BackedEnum
+     *
+     * @param  class-string<T>  $enum
+     * @return T|null
+     *
+     * @throws InvalidArgumentException When the option is present and is not a case of the enum.
      */
-    private static function agreementType(?string $type): GeideaAgreementType
+    private static function enumOption(string $enum, string $label, mixed $value): ?BackedEnum
     {
         return match (true) {
-            blank($type) => GeideaAgreementType::Unscheduled,
-            default => GeideaAgreementType::tryFrom(strtoupper($type)) ?? throw new InvalidArgumentException(
-                "Unknown Geidea agreement type '{$type}'; use UNSCHEDULED or RECURRING.",
-            ),
+            $value instanceof $enum => $value,
+            $value === null, $value === '' => null,
+            default => self::matchCase($enum, $label, $value),
         };
+    }
+
+    /**
+     * The case whose value equals a string ignoring letter case.
+     *
+     * @template T of BackedEnum
+     *
+     * @param  class-string<T>  $enum
+     * @return T
+     *
+     * @throws InvalidArgumentException When the value is not a string naming a case.
+     */
+    private static function matchCase(string $enum, string $label, mixed $value): BackedEnum
+    {
+        $matches = array_filter(
+            $enum::cases(),
+            static fn (BackedEnum $case): bool => is_string($value) && strcasecmp((string) $case->value, $value) === 0,
+        );
+
+        return array_shift($matches) ?? throw new InvalidArgumentException(sprintf(
+            "Unknown Geidea %s '%s'; use %s.",
+            $label,
+            is_string($value) ? $value : get_debug_type($value),
+            implode(' or ', array_map(static fn (BackedEnum $case): string => (string) $case->value, $enum::cases())),
+        ));
     }
 
     /**

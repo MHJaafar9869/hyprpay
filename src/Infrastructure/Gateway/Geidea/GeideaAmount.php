@@ -78,13 +78,13 @@ final readonly class GeideaAmount
      * An encoded JSON body with every {@see self::jsonToken()} replaced by its decimal text, as a bare
      * number: `"amount":"__GEIDEA_AMOUNT_0.10__"` becomes `"amount":0.10`.
      *
-     * Only the amount keys the payloads write are matched (`amount`, `captureAmount`, `refundAmount`).
+     * Only the amount keys the payloads write are matched (`amount`, `captureAmount`, `refundAmount`, `transactionAmount`).
      * Text from a payer is JSON-escaped, so a quote inside it can never form a key and a value of this
      * shape under another key is left a string.
      */
     public static function spliceInto(string $json): string
     {
-        return Value::string(preg_replace('/"(amount|captureAmount|refundAmount)":"'.self::TOKEN_OPEN.'(\d+\.\d{2})'.self::TOKEN_CLOSE.'"/', '"$1":$2', $json), $json);
+        return Value::string(preg_replace('/"(amount|captureAmount|refundAmount|transactionAmount)":"'.self::TOKEN_OPEN.'(\d+\.\d{2})'.self::TOKEN_CLOSE.'"/', '"$1":$2', $json), $json);
     }
 
     /**
