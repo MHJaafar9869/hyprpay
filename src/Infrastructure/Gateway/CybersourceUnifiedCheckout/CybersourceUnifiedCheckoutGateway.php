@@ -2293,8 +2293,9 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * Maps a CyberSource capture JSON response into a PaymentResult DTO.
      *
      * CyberSource answers a capture it accepted with `PENDING`: the capture was submitted for
-     * settlement, which normally completes it without the merchant waiting on it. That answer
-     * reads as {@see PaymentStatus::Captured} with `success` true, so the capture alone marks an
+     * settlement, which normally completes it without the merchant waiting on it. A merchant set
+     * up for online capture gets `TRANSMITTED` instead: the capture was sent to the processor at
+     * once. Either answer reads as {@see PaymentStatus::Captured} with `success` true, so the capture alone marks an
      * order paid. If settlement later rejects the capture, that shows up in transaction search or
      * a webhook, not in this result. Any other answer is mapped by {@see toPaymentResult()}. A
      * capture with no known outcome never reaches this mapper: {@see settleWith()} holds it as
@@ -2306,7 +2307,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
     {
         $result = $this->toPaymentResult($response);
 
-        return $this->statusString($response) === CybersourceTransactionStatus::Pending->value
+        return in_array($this->statusString($response), [CybersourceTransactionStatus::Pending->value, CybersourceTransactionStatus::Transmitted->value], true)
             ? new PaymentResult(
                 success: true,
                 status: PaymentStatus::Captured,

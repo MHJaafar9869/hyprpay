@@ -500,7 +500,9 @@ credential, flagged via `OrchestratedPaymentResult::$isWallet`.
 
 When you authorize first (`charge` with `capture: false`) and call `capture` later, CyberSource
 answers a capture it accepted with `PENDING`: the capture was submitted for settlement, and
-settlement normally completes it without you. `capture` reports that answer as `Captured` with
+settlement normally completes it without you. A merchant set up for online capture gets
+`TRANSMITTED` instead, meaning the capture went to the processor at once. `capture` reports
+either answer as `Captured` with
 `success` `true`, so the capture alone marks the order paid. If settlement later rejects the
 capture, that shows up in a transaction search or a webhook, not in this result. A capture whose
 outcome CyberSource did not give is still `Pending` with `outcomeUnknown` `true` (see **Undoing a request whose reply
