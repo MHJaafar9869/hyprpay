@@ -15,6 +15,7 @@ use Hyprpay\Payments\Domain\Command\RefundRequest;
 use Hyprpay\Payments\Domain\Command\ReversalRequest;
 use Hyprpay\Payments\Domain\Command\ValidatePayerAuthRequest;
 use Hyprpay\Payments\Domain\Command\VoidRequest;
+use Hyprpay\Payments\Domain\Exception\GatewayRequestException;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\CybersourceUnifiedCheckoutGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\Enums\CybersourceEndpoint;
@@ -60,7 +61,21 @@ it('never marks a keyless CyberSource call that moves money as replayable', func
     'pull funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->pullFunds(new PullFundsRequest(money: Money::minor(2500, 'USD'), cardNumber: '4111111111111111'))],
     'refund pull funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->refundPullFunds('aft_1')],
     'reverse pull funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->reversePullFunds('aft_1')],
+    'subscription reactivation billing missed cycles' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->activateSubscription('sub_1')],
+    'subscription reactivation without missed cycles' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->activateSubscription('sub_1', processMissedPayments: false)],
 ]);
+
+it('never resends a subscription reactivation answered 504 through the retrying client', function (): void {
+    $fake = (new FakeHttpClient)
+        ->queueBody('<html>Gateway Timeout</html>', 504)
+        ->queueJson(['id' => 'sub_1', 'status' => 'ACTIVE']);
+    $http = new RetryingHttpClient($fake, sleeper: static fn (int $microseconds): null => null);
+
+    expect(fn (): mixed => (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))->activateSubscription('sub_1'))
+        ->toThrow(GatewayRequestException::class);
+
+    expect($fake->requestCount())->toBe(1);
+});
 
 it('retries a keyless transaction search after a 503', function (): void {
     $fake = (new FakeHttpClient)
@@ -82,6 +97,8 @@ it('reads from a request path whether the endpoint moves money', function (strin
     'a refund' => ['/pts/v2/payments/7000000000000000001/refunds', true],
     'a pull reversal' => ['/pts/v1/pull-funds-transfer/aft_1/reversal', true],
     'a subscription' => ['/rbs/v1/subscriptions', true],
+    'a subscription reactivation' => ['/rbs/v1/subscriptions/sub_1/activate?processMissedPayments=false', true],
+    'a subscription suspension' => ['/rbs/v1/subscriptions/sub_1/suspend', false],
     'a search' => ['/tss/v2/searches', false],
     'a payout rate quote' => ['/pts/v2/payouts/fx-rates', false],
     'a payout query' => ['/pts/v2/payouts/transaction-query/oct_1', false],

@@ -1129,6 +1129,10 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * Read `reactivationInformation` from {@see getSubscription()} first to see how many payments
      * were missed and what they total.
      *
+     * Because reactivating can bill those cycles, the call is treated as one that moves money
+     * ({@see CybersourceEndpoint::movesMoney()}). It carries no idempotency key, so it is sent once
+     * and never re-sent after it may have reached CyberSource.
+     *
      * @param  string  $subscriptionId  CyberSource subscription id to reactivate.
      * @param  bool  $processMissedPayments  Whether to bill the cycles missed during suspension.
      */
