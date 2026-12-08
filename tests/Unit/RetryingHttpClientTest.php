@@ -2,9 +2,6 @@
 
 declare(strict_types=1);
 
-use GuzzleHttp\Exception\ConnectException;
-use GuzzleHttp\Exception\NetworkTimeoutException;
-use GuzzleHttp\Psr7\Request;
 use Hyprpay\Payments\Domain\Contract\HttpClient;
 use Hyprpay\Payments\Domain\Http\HttpRequest;
 use Hyprpay\Payments\Domain\Http\HttpResponse;
@@ -192,11 +189,7 @@ it('never resends a request that is not replayable after a failure that may have
 });
 
 it('resends a request that is not replayable when the connection never opened', function (): void {
-    $refused = new ConnectionException(
-        'cURL error 7: Failed to connect',
-        0,
-        new ConnectException('cURL error 7: Failed to connect', new Request('POST', 'https://gateway.test/charge')),
-    );
+    $refused = refusedConnection();
     $inner = new ThrowingHttpClient($refused, failures: 1, response: new HttpResponse(200, '{"ok":true}'));
 
     $response = retrying($inner, maxAttempts: 3, retryableExceptions: [ConnectionException::class])->send(unreplayableRequest());
@@ -236,7 +229,7 @@ function sequencedOutcomes(array $outcomes): HttpClient
  */
 function timedOutAfterSending(): ConnectionException
 {
-    return new ConnectionException('cURL error 28: Operation timed out', 0, new NetworkTimeoutException('cURL error 28: Operation timed out', new Request('POST', 'https://gateway.test/charge')));
+    return new ConnectionException('cURL error 28: Operation timed out', 0, guzzleReadTimeout());
 }
 
 /**
@@ -244,7 +237,7 @@ function timedOutAfterSending(): ConnectionException
  */
 function refusedConnection(): ConnectionException
 {
-    return new ConnectionException('cURL error 7: Failed to connect', 0, new ConnectException('cURL error 7: Failed to connect', new Request('POST', 'https://gateway.test/charge')));
+    return new ConnectionException('cURL error 7: Failed to connect', 0, guzzleConnectionRefused());
 }
 
 it('reports an earlier attempt that may have been processed when the retries are refused', function (): void {

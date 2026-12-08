@@ -6,7 +6,7 @@ use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\ConnectTimeoutException;
 use GuzzleHttp\Exception\NetworkException;
 use GuzzleHttp\Exception\NetworkTimeoutException;
-use GuzzleHttp\Exception\TransferException;
+use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\Psr7\Request;
 use Hyprpay\Payments\Infrastructure\Http\TransportFailure;
 use Illuminate\Http\Client\ConnectionException;
@@ -15,8 +15,11 @@ use Psr\Http\Message\RequestInterface;
 
 /**
  * A Guzzle 7 style transfer failure: it carries cURL's transfer info as its handler context.
+ *
+ * It extends RequestException because that constructor takes the message and the request in both
+ * Guzzle 7 and Guzzle 8, where TransferException's constructor differs between the two.
  */
-final class CurlInfoTransferException extends TransferException
+final class CurlInfoTransferException extends RequestException
 {
     /**
      * @param  array<string, mixed>  $context  cURL transfer info, as Guzzle 7 attaches it.
@@ -65,11 +68,16 @@ function transportRequest(): Request
 it('reads a refused connection and a connect timeout as never sent', function (): void {
     expect(TransportFailure::neverSent(wrappedTransportFailure(new ConnectException('refused', transportRequest()))))->toBeTrue()
         ->and(TransportFailure::neverSent(wrappedTransportFailure(new ConnectTimeoutException('connect timeout', transportRequest()))))->toBeTrue();
-});
+})->skip(! guzzleEight(), 'The exception for each transport failure is new in Guzzle 8.');
 
 it('reads a read timeout and a reset after sending as possibly sent', function (): void {
     expect(TransportFailure::neverSent(wrappedTransportFailure(new NetworkTimeoutException('timed out', transportRequest()))))->toBeFalse()
         ->and(TransportFailure::neverSent(wrappedTransportFailure(new NetworkException('reset', transportRequest()))))->toBeFalse();
+})->skip(! guzzleEight(), 'The exception for each transport failure is new in Guzzle 8.');
+
+it('reads a refused connection as never sent and a read timeout as possibly sent, as the installed Guzzle raises them', function (): void {
+    expect(TransportFailure::neverSent(wrappedTransportFailure(guzzleConnectionRefused())))->toBeTrue()
+        ->and(TransportFailure::neverSent(wrappedTransportFailure(guzzleReadTimeout())))->toBeFalse();
 });
 
 it('reads the request size from cURL info when the exception carries it', function (): void {
