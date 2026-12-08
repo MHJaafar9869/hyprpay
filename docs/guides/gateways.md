@@ -838,11 +838,14 @@ carries an idempotency key, which CyberSource deduplicates it by. The key is the
 
 A call that ends up with no key (for example a `capture` or `refund` without `idempotencyKey`, a
 `charge` with neither `idempotencyKey` nor `orderReference`, or any `activateSubscription`) is sent
-once. It is never re-sent after
-any response or after a failure that may have reached CyberSource, and is retried only when the
-connection provably never opened. Every other call, including the `POST`s that only read (a
-transaction search, a capture context or Microform session, a BIN lookup, and the 3-D Secure setup,
-enrolment and validation steps), is retried as usual.
+once. It is never re-sent after any response or after a failure that may have reached CyberSource,
+and is retried only when the connection provably never opened. Every other call, including the
+`POST`s that only read (a transaction search, a capture context or Microform session, a BIN lookup,
+and the 3-D Secure setup, enrolment and validation steps), is retried as usual.
+
+The same retry layer serves every gateway, so when its retries run out, every driver, not only
+CyberSource, now gets the earliest attempt that may have reached the gateway (a failure after the
+request was sent, or a `500`, `502` or `504` answer) instead of the last attempt's failure.
 
 Finally, `refreshPaymentStatus` asks CyberSource to re-check with the **processor**, for the
 alternative payment methods that settle asynchronously — unlike `getTransaction`, which reads
