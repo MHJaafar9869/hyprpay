@@ -126,6 +126,20 @@ function unknownOutcomeRefundAndTransferCalls(): array
 }
 
 /**
+ * The answers that say the request duplicates one CyberSource has already seen, each as the client
+ * that gives it on the first attempt.
+ *
+ * @return array<string, array{Closure(): HttpClient}>
+ */
+function unknownOutcomeDuplicateAnswers(): array
+{
+    return [
+        'a 409' => [static fn (): HttpClient => (new FakeHttpClient)->queueBody('{}', 409)],
+        'a duplicate request' => [static fn (): HttpClient => (new FakeHttpClient)->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'DUPLICATE_REQUEST'], 400)],
+    ];
+}
+
+/**
  * The ways CyberSource can leave a call without an outcome, each as the client that produces it.
  *
  * @return array<string, array{Closure(): HttpClient}>
@@ -137,6 +151,7 @@ function unknownOutcomeAnswers(): array
         'a 500 with no CyberSource status' => [static fn (): HttpClient => (new FakeHttpClient)->queueBody('<html>Internal Server Error</html>', 500)],
         'a lost answer' => [static fn (): HttpClient => unknownOutcomeThrowingClient(unknownOutcomeReadTimeout())],
         'a processor timeout' => [static fn (): HttpClient => (new FakeHttpClient)->queueJson(['id' => '7000000000000000002', 'status' => 'DECLINED', 'errorInformation' => ['reason' => 'PROCESSOR_TIMEOUT']], 201)],
+        ...unknownOutcomeDuplicateAnswers(),
     ];
 }
 
@@ -351,6 +366,49 @@ it('holds a keyed charge as pending when a retry after a possibly processed atte
     'a 504 then a duplicate request' => [new HttpResponse(504, '<html>Gateway Timeout</html>'), new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"DUPLICATE_REQUEST"}')],
     'a lost answer then a 409' => [unknownOutcomeReadTimeout(), new HttpResponse(409, '{}')],
 ]);
+
+it('holds a keyed charge as pending when the retry after a 503 is answered as a duplicate', function (HttpResponse $duplicate): void {
+    $inner = unknownOutcomeSequence([new HttpResponse(503, '<html>Service Unavailable</html>'), $duplicate]);
+    $http = new RetryingHttpClient($inner, sleeper: static fn (int $microseconds): null => null);
+
+    $result = (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))
+        ->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1'));
+
+    expect($inner->attempts)->toBe(2)
+        ->and($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->success)->toBeFalse()
+        ->and($result->outcomeUnknown)->toBeTrue();
+})->with([
+    'a duplicate request' => [new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"DUPLICATE_REQUEST"}')],
+    'a 409' => [new HttpResponse(409, '{}')],
+]);
+
+it('holds a money call answered as a duplicate on its first attempt as pending', function (Closure $call, Closure $client): void {
+    $result = $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $client()));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->success)->toBeFalse()
+        ->and($result->outcomeUnknown)->toBeTrue()
+        ->and($result->message)->toContain('may still have been processed');
+})->with(unknownOutcomeMoneyCalls())->with(unknownOutcomeDuplicateAnswers());
+
+it('holds a charge sent again under the same key after a lost answer as pending when it is answered as a duplicate', function (): void {
+    $inner = unknownOutcomeSequence([
+        unknownOutcomeReadTimeout(),
+        new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"DUPLICATE_REQUEST"}'),
+    ]);
+    $gateway = new CybersourceUnifiedCheckoutGateway(testCredentials(), $inner);
+    $request = new ChargeRequest(transientToken: 'tok', money: Money::minor(2500, 'USD'), orderReference: 'ORD-1', idempotencyKey: 'pay-ORD-1');
+
+    $first = $gateway->charge($request);
+    $again = $gateway->charge($request);
+
+    expect($inner->attempts)->toBe(2)
+        ->and($first->outcomeUnknown)->toBeTrue()
+        ->and($again->status)->toBe(PaymentStatus::Pending)
+        ->and($again->outcomeUnknown)->toBeTrue()
+        ->and($again->code)->toBe('DUPLICATE_REQUEST');
+});
 
 it('still fails a keyed charge whose retry after a 504 is refused for another reason', function (): void {
     $inner = unknownOutcomeSequence([new HttpResponse(504, '<html>Gateway Timeout</html>'), new HttpResponse(400, '{"status":"INVALID_REQUEST","reason":"MISSING_FIELD"}')]);
