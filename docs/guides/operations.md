@@ -223,8 +223,10 @@ records a SHA-256 fingerprint of the transient token it was obtained for, and `c
 different one. A pass earned by one card can then never be spent on another, nor on a copy of the
 token with edited claims. `charge` also throws, before any call, when the result does not prove the
 payer was authenticated: its `success` is `false` (the authentication failed, or its ECI was only
-attempted or not authenticated, see **ECI enforcement** below), or it `requiresChallenge()` (an
-enrolment that asked for a challenge, which only the following `validatePayerAuth` can prove). The
+attempted or not authenticated, see **ECI enforcement** below), it `requiresChallenge()` (an
+enrolment that asked for a challenge, which only the following `validatePayerAuth` can prove), or
+its `status` is not `AUTHENTICATION_SUCCESSFUL` (for example a `PENDING_AUTHENTICATION` that carries
+no `stepUpUrl`). The
 `consumerAuthenticationInformation` sent with the charge is built from that result alone, and when
 the charge sets no `commerceIndicator` the one the result calls for (its `indicator`, else its
 `ecommerceIndicator`, such as `vbv` or `spa`) is sent, so the payment is processed as authenticated. Keep the result server-side between the steps (in the session, for

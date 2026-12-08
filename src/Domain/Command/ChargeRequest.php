@@ -23,8 +23,9 @@ use Hyprpay\Payments\Domain\ValueObject\Money;
  * {@see PayerAuthResult} this server got back from enrolment or validation, kept server-side
  * between the steps. The charge is then refused with a {@see PaymentVerificationException},
  * before any call to the gateway, unless the result was obtained for this charge's transient
- * token and proves the payer was authenticated (it succeeded and does not wait on a challenge),
- * and the consumer-authentication fields are built from that result alone. The raw
+ * token and proves the payer was authenticated (it succeeded with the status
+ * `AUTHENTICATION_SUCCESSFUL` and does not wait on a challenge), and the
+ * consumer-authentication fields are built from that result alone. The raw
  * `consumerAuthentication` array is the unverified path, kept for backward compatibility: it is
  * forwarded as given, so it must never be filled from anything the browser sent.
  */
@@ -45,7 +46,7 @@ final readonly class ChargeRequest
      * @param  bool  $useRawFingerprintSessionId  When true, CyberSource uses the device fingerprint session id exactly as sent instead of the default merchant-prefixed lookup
      * @param  Installment|null  $installment  Optional issuer-funded installment plan to split the charge across (maps to processingInformation.installment)
      * @param  string|null  $merchantTransactionId  Unique id you assign to this request; required on the original call if you may later need a timeout void or reversal
-     * @param  PayerAuthResult|null  $payerAuthResult  Verified 3DS proof: the result this server obtained from enrollPayerAuth or validatePayerAuth for this same transient token. The charge is refused when the token does not match it or it does not prove authentication (failed, not fully authenticated, or still waiting on a challenge), and the consumer-authentication fields are built from it alone
+     * @param  PayerAuthResult|null  $payerAuthResult  Verified 3DS proof: the result this server obtained from enrollPayerAuth or validatePayerAuth for this same transient token. The charge is refused when the token does not match it or it does not prove authentication (failed, not fully authenticated, still waiting on a challenge, or a status other than AUTHENTICATION_SUCCESSFUL), and the consumer-authentication fields are built from it alone
      */
     public function __construct(
         public string $transientToken,

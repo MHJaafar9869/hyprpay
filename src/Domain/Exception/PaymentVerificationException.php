@@ -38,8 +38,10 @@ final class PaymentVerificationException extends GatewayException
      *
      * Covers a result whose authentication failed, one whose ECI was only attempted or not
      * authenticated (both leave {@see PayerAuthResult::$success} false), and an enrolment result
-     * that still waits on a challenge ({@see PayerAuthResult::requiresChallenge()}): only the
-     * validation that follows the challenge can prove it.
+     * that still waits on a challenge ({@see PayerAuthResult::requiresChallenge()}, or any
+     * {@see PayerAuthResult::$status} other than `AUTHENTICATION_SUCCESSFUL`, such as a
+     * `PENDING_AUTHENTICATION` that carries no step-up URL): only the validation that follows the
+     * challenge can prove it.
      */
     public static function payerAuthNotAuthenticated(): self
     {

@@ -158,6 +158,26 @@ it('refuses a 3-D Secure result that does not prove the payer was authenticated,
         'status' => 'AUTHENTICATION_SUCCESSFUL',
         'consumerAuthenticationInformation' => ['cavv' => 'attempt-cavv', 'eciRaw' => '06', 'paresStatus' => 'A'],
     ]],
+    'a pending authentication with no step-up URL' => [[
+        'status' => 'PENDING_AUTHENTICATION',
+        'consumerAuthenticationInformation' => [
+            'accessToken' => 'acs-access-token',
+            'veresEnrolled' => 'Y',
+            'authenticationTransactionId' => 'auth-4',
+            'specificationVersion' => '2.2.0',
+        ],
+    ]],
+    'a pending challenge in the older ACS URL and PAReq shape' => [[
+        'status' => 'PENDING_AUTHENTICATION',
+        'consumerAuthenticationInformation' => [
+            'acsUrl' => 'https://acs.test/pareq',
+            'pareq' => 'pareq-value',
+            'veresEnrolled' => 'Y',
+            'xid' => 'xid-5',
+            'authenticationTransactionId' => 'auth-5',
+            'specificationVersion' => '1.0.2',
+        ],
+    ]],
 ]);
 
 /**
