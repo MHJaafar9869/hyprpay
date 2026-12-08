@@ -14,11 +14,13 @@ use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
 use Hyprpay\Payments\Tests\Support\ArrayConfig;
+use Hyprpay\Payments\Tests\Support\MemoryLogger;
 use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\Repository;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
+use Illuminate\Log\LogManager;
 
 /**
  * An in-memory cache store that notes how long each lock it hands out is held for.
@@ -71,31 +73,62 @@ final class StoreRecordingCacheFactory implements CacheFactory
 }
 
 /**
+ * A log manager that hands out one in-memory logger and notes every channel asked for.
+ */
+final class ChannelRecordingLogManager extends LogManager
+{
+    /**
+     * @var list<mixed>
+     */
+    public array $requested = [];
+
+    public function __construct(Container $app, public readonly MemoryLogger $logger)
+    {
+        parent::__construct($app);
+    }
+
+    /**
+     * Note the channel and return the one logger.
+     *
+     * @param  mixed  $channel
+     */
+    public function channel($channel = null): MemoryLogger
+    {
+        $this->requested[] = $channel;
+
+        return $this->logger;
+    }
+}
+
+/**
  * Register the provider's hosted fields bindings into a bare container.
  *
  * Only the hosted fields bindings are registered: the rest of register() wants a full Laravel
- * application (paths, the log manager), which these tests do not need.
+ * application (paths, the real log manager), which these tests do not need.
  *
  * @param  array<string, mixed>  $config  The whole configuration, `gateway` and `app` keys included.
- * @return array{0: Container, 1: FakeHttpClient, 2: RecordingEventDispatcher, 3: StoreRecordingCacheFactory, 4: LockRecordingArrayStore}
+ * @param  EventDispatcher|null  $events  The dispatcher to bind; a recording one when null.
+ * @return array{0: Container, 1: FakeHttpClient, 2: EventDispatcher, 3: StoreRecordingCacheFactory, 4: LockRecordingArrayStore, 5: ChannelRecordingLogManager}
  */
-function hostedFieldsProviderContainer(array $config): array
+function hostedFieldsProviderContainer(array $config, ?EventDispatcher $events = null): array
 {
     $app = new Container;
     $http = new FakeHttpClient;
-    $events = new RecordingEventDispatcher;
+    $events ??= new RecordingEventDispatcher;
     $store = new LockRecordingArrayStore;
     $caches = new StoreRecordingCacheFactory(new Repository($store));
+    $logs = new ChannelRecordingLogManager($app, new MemoryLogger);
 
     $app->instance(ConfigRepository::class, new ArrayConfig($config));
     $app->instance(PaymentGatewayFactory::class, new PaymentGatewayFactory($http, recordingResolver(testCredentials())));
     $app->instance(EventDispatcher::class, $events);
     $app->instance(CacheFactory::class, $caches);
+    $app->instance(LogManager::class, $logs);
 
     $provider = new GatewayServiceProvider($app);
     (new ReflectionMethod($provider, 'registerHostedFields'))->invoke($provider);
 
-    return [$app, $http, $events, $caches, $store];
+    return [$app, $http, $events, $caches, $store, $logs];
 }
 
 it('signs client tokens with the application key when no hosted fields secret is set', function (?string $secret): void {
@@ -129,11 +162,34 @@ it('dispatches hosted fields events only while events are enabled', function (bo
 
     $app->make(HostedFieldsCheckout::class)->pay(hostedFieldsSession(['requirePayerAuth' => false]), fakeJwt(['jti' => 'card-1']));
 
-    expect(array_filter($events->dispatched(), static fn (PaymentEvent $event): bool => $event instanceof HostedFieldsCharged))->toHaveCount($expected);
+    expect($events)->toBeInstanceOf(RecordingEventDispatcher::class)
+        ->and(array_filter($events->dispatched(), static fn (PaymentEvent $event): bool => $event instanceof HostedFieldsCharged))->toHaveCount($expected);
 })->with([
     'enabled' => [true, 1],
     'disabled' => [false, 0],
 ]);
+
+it('logs a failing charge listener to the package log channel', function (): void {
+    $events = new class implements EventDispatcher
+    {
+        /**
+         * Throw for every event, as a broken listener would.
+         */
+        public function dispatch(PaymentEvent $event): void
+        {
+            throw new RuntimeException('Listener down');
+        }
+    };
+    [$app, $http, , , , $logs] = hostedFieldsProviderContainer(['app' => ['key' => 'base64:app-key']], $events);
+    $http->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+
+    $result = $app->make(HostedFieldsCheckout::class)->pay(hostedFieldsSession(['requirePayerAuth' => false]), fakeJwt(['jti' => 'card-1']));
+
+    expect($result->transactionId)->toBe('txn-1')
+        ->and($logs->requested)->toBe(['hyprpay'])
+        ->and($logs->logger->records)->toHaveCount(2)
+        ->and($logs->logger->records[0]['message'])->toBe('gateway.hosted_fields.listener_failed');
+});
 
 it('keeps hosted fields state in the configured cache store', function (?string $store): void {
     [$app, , , $caches] = hostedFieldsProviderContainer(['app' => ['key' => 'base64:app-key'], 'gateway' => ['hosted_fields' => ['cache' => $store]]]);

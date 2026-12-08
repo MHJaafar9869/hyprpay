@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 use Hyprpay\Payments\Application\PaymentGatewayFactory;
 use Hyprpay\Payments\Domain\Command\HostedFieldsSessionRequest;
+use Hyprpay\Payments\Domain\Contract\EventDispatcher;
 use Hyprpay\Payments\Domain\Contract\HttpClient;
 use Hyprpay\Payments\Domain\Enum\GatewayName;
 use Hyprpay\Payments\Domain\Enum\HostedFieldsError;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
+use Hyprpay\Payments\Domain\Event\PaymentCharged;
 use Hyprpay\Payments\Domain\Event\PaymentEvent;
 use Hyprpay\Payments\Domain\Exception\UnsupportedOperationException;
 use Hyprpay\Payments\Domain\Http\HttpRequest;
@@ -21,18 +23,29 @@ use Hyprpay\Payments\Infrastructure\Events\RecordingEventDispatcher;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
+use Hyprpay\Payments\Tests\Support\MemoryLogger;
 use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\Repository;
 use Illuminate\Support\Carbon;
+use Psr\Log\LoggerInterface;
 
 /**
  * Build a checkout over the given HTTP client, an in-memory cache, and a recording dispatcher.
  *
+ * The same dispatcher is given to the gateway factory, so an event a decorated driver raised
+ * would be seen alongside the ones the checkout dispatches itself.
+ *
  * @param  Repository|null  $cache  Cache to hold the checkout's state; a fresh in-memory one when null.
  * @param  int  $maxEnrollments  How many 3-D Secure enrollments one session may start.
+ * @param  LoggerInterface|null  $logger  Logger for what the checkout handles instead of throwing.
  */
-function hostedFieldsCheckout(HttpClient $http, ?RecordingEventDispatcher $events = null, ?Repository $cache = null, int $maxEnrollments = 5): HostedFieldsCheckout
-{
+function hostedFieldsCheckout(
+    HttpClient $http,
+    ?EventDispatcher $events = null,
+    ?Repository $cache = null,
+    int $maxEnrollments = 5,
+    ?LoggerInterface $logger = null,
+): HostedFieldsCheckout {
     $events ??= new RecordingEventDispatcher;
 
     return new HostedFieldsCheckout(
@@ -41,7 +54,57 @@ function hostedFieldsCheckout(HttpClient $http, ?RecordingEventDispatcher $event
         $cache ?? new Repository(new ArrayStore),
         $events,
         maxEnrollments: $maxEnrollments,
+        logger: $logger,
     );
+}
+
+/**
+ * A dispatcher that keeps every event and whose listener throws for one event class, a few times.
+ *
+ * @param  class-string<PaymentEvent>  $failing  The event class whose listener throws.
+ * @param  int  $failures  How many times it throws before it lets that event through.
+ */
+function hostedFieldsFailingDispatcher(string $failing, int $failures): EventDispatcher
+{
+    return new class($failing, $failures) implements EventDispatcher
+    {
+        /**
+         * @var list<PaymentEvent>
+         */
+        public array $dispatched = [];
+
+        /**
+         * @param  class-string<PaymentEvent>  $failing
+         */
+        public function __construct(private readonly string $failing, private int $failures) {}
+
+        /**
+         * Keep the event, then throw when it is the failing class and failures remain.
+         */
+        public function dispatch(PaymentEvent $event): void
+        {
+            $this->dispatched[] = $event;
+
+            if (! $event instanceof $this->failing || $this->failures === 0) {
+                return;
+            }
+
+            $this->failures--;
+
+            throw new RuntimeException('Listener down');
+        }
+    };
+}
+
+/**
+ * Count the dispatched events of one class.
+ *
+ * @param  list<PaymentEvent>  $dispatched
+ * @param  class-string<PaymentEvent>  $class
+ */
+function hostedFieldsEventCount(array $dispatched, string $class): int
+{
+    return count(array_filter($dispatched, static fn (PaymentEvent $event): bool => $event instanceof $class));
 }
 
 /**
@@ -412,6 +475,72 @@ it('charges a session once and replays the outcome on every later call', functio
         ->and($charged[0]->orderReference)->toBe('ORDER-1')
         ->and($charged[0]->money->minorAmount)->toBe(25000)
         ->and($charged[0]->result->transactionId)->toBe('txn-4');
+});
+
+it('announces an answered charge with PaymentCharged and HostedFieldsCharged, once each', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'txn-11', 'status' => 'AUTHORIZED']);
+    $events = new RecordingEventDispatcher;
+    $checkout = hostedFieldsCheckout($http, $events);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect(hostedFieldsEventCount($events->dispatched(), PaymentCharged::class))->toBe(1)
+        ->and(hostedFieldsChargedEvents($events))->toHaveCount(1)
+        ->and(hostedFieldsChargedEvents($events)[0]->answered)->toBeTrue();
+});
+
+it('announces a charge that raised an error with HostedFieldsCharged alone', function (): void {
+    $events = new RecordingEventDispatcher;
+    $http = hostedFieldsChargeHook(static fn (): HttpResponse => throw new RuntimeException('Connection reset'), new FakeHttpClient);
+
+    hostedFieldsCheckout($http, $events)->pay(hostedFieldsSession(['requirePayerAuth' => false]), fakeJwt(['jti' => 'card-1']));
+
+    expect(hostedFieldsEventCount($events->dispatched(), PaymentCharged::class))->toBe(0)
+        ->and(hostedFieldsChargedEvents($events))->toHaveCount(1)
+        ->and(hostedFieldsChargedEvents($events)[0]->answered)->toBeFalse();
+});
+
+it('keeps the charge outcome when a PaymentCharged listener throws, and dispatches it again on the next call', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'txn-12', 'status' => 'AUTHORIZED']);
+    $events = hostedFieldsFailingDispatcher(PaymentCharged::class, 1);
+    $logger = new MemoryLogger;
+    $checkout = hostedFieldsCheckout($http, $events, logger: $logger);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $first = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $replay = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect($first->status)->toBe(PaymentStatus::Authorized)
+        ->and($first->transactionId)->toBe('txn-12')
+        ->and($replay->status)->toBe(PaymentStatus::Authorized)
+        ->and(chargeCount($http))->toBe(1)
+        ->and(hostedFieldsEventCount($events->dispatched, PaymentCharged::class))->toBe(2)
+        ->and(hostedFieldsEventCount($events->dispatched, HostedFieldsCharged::class))->toBe(1)
+        ->and($logger->records)->toHaveCount(1)
+        ->and($logger->records[0]['level'])->toBe('error')
+        ->and($logger->records[0]['context'])->toMatchArray(['event' => 'PaymentCharged', 'session' => 'session-1', 'order' => 'ORDER-1']);
+});
+
+it('returns the stored outcome when a HostedFieldsCharged listener throws, and dispatches it again until it goes through', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'txn-13', 'status' => 'AUTHORIZED']);
+    $events = hostedFieldsFailingDispatcher(HostedFieldsCharged::class, 1);
+    $logger = new MemoryLogger;
+    $checkout = hostedFieldsCheckout($http, $events, logger: $logger);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $first = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $third = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect($first->status)->toBe(PaymentStatus::Authorized)
+        ->and($third->transactionId)->toBe('txn-13')
+        ->and(chargeCount($http))->toBe(1)
+        ->and(hostedFieldsEventCount($events->dispatched, HostedFieldsCharged::class))->toBe(2)
+        ->and(hostedFieldsEventCount($events->dispatched, PaymentCharged::class))->toBe(1)
+        ->and($logger->records)->toHaveCount(1)
+        ->and($logger->records[0]['context']['event'])->toBe('HostedFieldsCharged');
 });
 
 it('refuses a second charge while the first is still running', function (): void {

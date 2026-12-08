@@ -9,6 +9,7 @@ use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Event\AuthorizationReversed;
 use Hyprpay\Payments\Domain\Event\CheckoutSessionCreated;
 use Hyprpay\Payments\Domain\Event\DccRateQuoted;
+use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
 use Hyprpay\Payments\Domain\Event\InstrumentVaulted;
 use Hyprpay\Payments\Domain\Event\PayerAuthenticationEciRejected;
 use Hyprpay\Payments\Domain\Event\PayerAuthenticationEnrolled;
@@ -52,9 +53,19 @@ final readonly class RecordingPaymentEventListener
 
     /**
      * Handle any payment event by recording its normalised activity entry.
+     *
+     * A {@see HostedFieldsCharged} whose charge the driver answered is skipped: the
+     * {@see PaymentCharged} dispatched for the same charge already recorded it, and the store
+     * appends a row (and a payment, when successful) for every record it is given, so recording
+     * both would count the charge twice. One the driver did not answer (its answer was lost, or
+     * the request was refused with an error) has no PaymentCharged, so it is recorded.
      */
     public function handle(PaymentEvent $event): void
     {
+        if ($event instanceof HostedFieldsCharged && $event->answered) {
+            return;
+        }
+
         $this->activity->record($this->toRecord($event));
     }
 
@@ -70,6 +81,7 @@ final readonly class RecordingPaymentEventListener
 
         return match (true) {
             $event instanceof PaymentCharged => PaymentActivityRecord::make($operation, $gateway, $event->result->status, $event->result->success, $event->orderReference, $event->result->transactionId, null, $event->money, $when, $calls),
+            $event instanceof HostedFieldsCharged => PaymentActivityRecord::make($operation, $gateway, $event->result->status, $event->result->success, $event->orderReference, $event->result->transactionId, $event->sessionId, $event->money, $when, $calls),
             $event instanceof PaymentCaptured => PaymentActivityRecord::make($operation, $gateway, $event->result->status, $event->result->success, $event->orderReference, $event->result->transactionId, $event->transactionId, $event->money, $when, $calls),
             $event instanceof AuthorizationReversed => PaymentActivityRecord::make($operation, $gateway, $event->result->status, $event->result->success, $event->orderReference, $event->result->transactionId, $event->transactionId, $event->money, $when, $calls),
             $event instanceof PaymentVoided => PaymentActivityRecord::make($operation, $gateway, $event->result->status, $event->result->success, $event->orderReference, $event->result->transactionId, $event->transactionId, null, $when, $calls),

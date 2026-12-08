@@ -221,8 +221,9 @@ final class GatewayServiceProvider extends ServiceProvider
      *
      * The token secret falls back to the application key when no dedicated secret is set, and
      * the checkout's state lives in the configured cache store. Like the factory, the checkout
-     * dispatches events only while `gateway.events.enabled` is on. Its pay lock is held for as
-     * long as the HTTP transport can take to answer a charge (see {@see hostedFieldsLockSeconds()}).
+     * dispatches events only while `gateway.events.enabled` is on, and logs a failing charge
+     * listener to the package's log channel. Its pay lock is held for as long as the HTTP
+     * transport can take to answer a charge (see {@see hostedFieldsLockSeconds()}).
      */
     private function registerHostedFields(): void
     {
@@ -245,6 +246,7 @@ final class GatewayServiceProvider extends ServiceProvider
                 ttlSeconds: Value::int($config->get('gateway.hosted_fields.ttl'), 1800),
                 payLockSeconds: self::hostedFieldsLockSeconds($config),
                 maxEnrollments: Value::int($config->get('gateway.hosted_fields.max_enrollments'), 5),
+                logger: self::packageLogger($app),
             );
         });
     }
@@ -291,7 +293,7 @@ final class GatewayServiceProvider extends ServiceProvider
      * Resolve the PSR-3 logger the SDK writes to — the configured channel, or the
      * dedicated daily "hyprpay" channel.
      */
-    private static function packageLogger(Application $app): LoggerInterface
+    private static function packageLogger(Container $app): LoggerInterface
     {
         $channel = $app->make(ConfigRepository::class)->get('gateway.logging.channel');
         $name = is_string($channel) && $channel !== '' ? $channel : 'hyprpay';

@@ -19,6 +19,7 @@ use Hyprpay\Payments\Domain\Enum\HostedFieldsError;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
 use Hyprpay\Payments\Domain\Event\PaymentCharged;
+use Hyprpay\Payments\Domain\Event\PaymentEvent;
 use Hyprpay\Payments\Domain\Exception\GatewayRequestException;
 use Hyprpay\Payments\Domain\Exception\HostedFieldsException;
 use Hyprpay\Payments\Domain\Exception\UnsupportedOperationException;
@@ -38,6 +39,7 @@ use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use InvalidArgumentException;
 use LogicException;
+use Psr\Log\LoggerInterface;
 use Throwable;
 
 /**
@@ -58,7 +60,10 @@ use Throwable;
  *  - {@see pay()} runs at most once per session. It holds a cache lock while charging, uses the
  *    session id as the gateway idempotency key, and stores the outcome so a retry replays it
  *    instead of charging again. An outcome that is lost on the way back is stored and reported
- *    as pending, never as failed, so the payer is not invited to pay twice.
+ *    as pending, never as failed, so the payer is not invited to pay twice. Monitoring cannot
+ *    change that outcome: the charge runs on a driver that dispatches no events, the outcome is
+ *    stored first, and the charge events are dispatched after it, a failing listener being
+ *    logged rather than thrown.
  *
  * State lives in the injected cache, which must be shared between the web servers and support
  * atomic locks. Only CyberSource Unified Checkout supports hosted fields; a session for any other
@@ -90,6 +95,13 @@ final readonly class HostedFieldsCheckout
      * The 400 reason CyberSource gives for a request it has already seen, whose outcome is the earlier one's.
      */
     private const DUPLICATE_REQUEST = 'DUPLICATE_REQUEST';
+
+    /**
+     * The events announcing a charge, in the order they are dispatched.
+     *
+     * @var list<class-string<PaymentEvent>>
+     */
+    private const CHARGE_EVENTS = [PaymentCharged::class, HostedFieldsCharged::class];
 
     private const PAYER_AUTH_AUTHENTICATED = 'authenticated';
 
@@ -128,10 +140,11 @@ final readonly class HostedFieldsCheckout
      * @param  PaymentGatewayFactory  $gateways  Builds the drivers the payment runs on.
      * @param  HostedFieldsTokens  $tokens  Signs the session into the client token.
      * @param  CacheRepository  $cache  Shared cache holding 3-D Secure results, pay outcomes, locks, and the origins with live sessions.
-     * @param  EventDispatcher|null  $events  Dispatcher for {@see HostedFieldsCharged}, or null to dispatch nothing.
+     * @param  EventDispatcher|null  $events  Dispatcher for the charge's {@see PaymentCharged} and {@see HostedFieldsCharged}, or null to dispatch neither.
      * @param  int  $ttlSeconds  How long a session and its client token stay valid, at most {@see MAX_TTL_SECONDS}.
      * @param  int  $payLockSeconds  How long a charge may hold the session's pay lock: longer than the transport can take to answer, retries included.
      * @param  int  $maxEnrollments  How many 3-D Secure enrollments one session may start.
+     * @param  LoggerInterface|null  $logger  Logger for what the checkout handles instead of throwing (a listener that fails on a charge event), or null to log nothing.
      */
     public function __construct(
         private PaymentGatewayFactory $gateways,
@@ -141,6 +154,7 @@ final readonly class HostedFieldsCheckout
         private int $ttlSeconds = 1800,
         private int $payLockSeconds = 120,
         private int $maxEnrollments = 5,
+        private ?LoggerInterface $logger = null,
     ) {}
 
     /**
@@ -347,9 +361,13 @@ final readonly class HostedFieldsCheckout
      * {@see PaymentStatus::Pending}: settle it before taking another payment, by looking it up
      * with the order reference or by a timeout void or reversal keyed on the session id. Once the
      * outcome is stored, the 3-D Secure record of the card that paid is deleted, so its
-     * cryptogram is not kept past its one use. The first outcome is announced with
-     * {@see HostedFieldsCharged}; the driver's own {@see PaymentCharged} still fires for an
-     * answered charge.
+     * cryptogram is not kept past its one use.
+     *
+     * The charge runs on a driver that dispatches no events, so no listener can turn it into an
+     * error. Once the outcome is stored, the checkout dispatches {@see PaymentCharged} (when the
+     * driver returned a result) and {@see HostedFieldsCharged} itself, each once. A listener that
+     * throws is logged and its event is dispatched again on the next call for the session, until
+     * it goes through; the outcome is returned either way.
      *
      * @param  string  $transientToken  Transient token Microform minted for the payer's card.
      * @param  BillingAddress|null  $billTo  Payer-entered billing address; the same one sent to {@see enrollPayerAuth()}.
@@ -373,7 +391,7 @@ final readonly class HostedFieldsCheckout
         }
 
         try {
-            return $this->storedOutcome($session)
+            return $this->replay($session)
                 ?? $this->charge($session, $transientToken, $billTo, $deviceFingerprintId);
         } finally {
             $lock->release();
@@ -382,6 +400,12 @@ final readonly class HostedFieldsCheckout
 
     /**
      * Send the one charge a session is allowed, then store and announce its outcome.
+     *
+     * The charge goes through a driver built without the event decorator. Every exception it
+     * raises is caught on purpose: once the request may have reached the gateway, a failure
+     * leaves the outcome unknown, and an unknown outcome must be reported as pending rather than
+     * surfacing as an error the payer would retry. Only a refusal from the allowlist in
+     * {@see refused()} proves nothing was charged.
      *
      * @throws HostedFieldsException When the session has expired, or the 3-D Secure proof is missing or failed.
      */
@@ -394,9 +418,8 @@ final readonly class HostedFieldsCheckout
         $this->guardLive($session);
 
         $proof = $this->payerAuthProof($session, $transientToken);
-        $gateway = $this->gateways->make($session->gateway);
-
-        $result = $this->attemptCharge($gateway, new ChargeRequest(
+        $gateway = $this->gateways->withoutEvents()->make($session->gateway);
+        $request = new ChargeRequest(
             transientToken: $transientToken,
             money: $session->money,
             capture: $session->capture,
@@ -407,45 +430,119 @@ final readonly class HostedFieldsCheckout
             deviceFingerprintId: $deviceFingerprintId,
             idempotencyKey: $session->id,
             merchantTransactionId: $session->id,
-        ));
+        );
 
+        try {
+            $result = $gateway->charge($request);
+            $answered = true;
+        } catch (Throwable $throwable) {
+            $result = $this->unansweredCharge($throwable);
+            $answered = false;
+        }
+
+        $unannounced = $this->chargeEvents($answered);
+
+        $this->storeOutcome($session, $result, $answered, $unannounced);
+        $this->cache->forget($this->payerAuthKey($session, $transientToken));
+        $this->announce($session, $result, $answered, $unannounced);
+
+        return $result;
+    }
+
+    /**
+     * The events a new outcome owes: both for a result the driver returned, only
+     * {@see HostedFieldsCharged} for a charge that raised an error, none without a dispatcher.
+     *
+     * @return list<class-string<PaymentEvent>>
+     */
+    private function chargeEvents(bool $answered): array
+    {
+        return match (true) {
+            ! $this->events instanceof EventDispatcher => [],
+            $answered => self::CHARGE_EVENTS,
+            default => [HostedFieldsCharged::class],
+        };
+    }
+
+    /**
+     * Store a session's pay outcome with the charge events it still owes.
+     *
+     * @param  bool  $answered  Whether the driver returned the result (rather than raising an error).
+     * @param  list<class-string<PaymentEvent>>  $unannounced  The charge events not yet dispatched successfully.
+     */
+    private function storeOutcome(HostedFieldsSession $session, PaymentResult $result, bool $answered, array $unannounced): void
+    {
         $this->cache->put($this->key($session, 'outcome'), [
             'success' => $result->success,
             'status' => $result->status->value,
             'transactionId' => $result->transactionId,
             'code' => $result->code,
             'message' => $result->message,
+            'answered' => $answered,
+            'unannounced' => $unannounced,
         ], $this->outcomeTtl($session));
-
-        $this->cache->forget($this->payerAuthKey($session, $transientToken));
-
-        $this->events?->dispatch(new HostedFieldsCharged(
-            gateway: $session->gateway,
-            sessionId: $session->id,
-            orderReference: $session->reference,
-            money: $session->money,
-            result: $result,
-        ));
-
-        return $result;
     }
 
     /**
-     * Run the charge, turning an exception into the outcome it implies.
+     * Dispatch the charge events still owed, and store which of them are still owed afterwards.
      *
-     * Every exception is caught on purpose: once the request may have reached the gateway, any
-     * failure (including one raised by a listener after the gateway answered) leaves the outcome
-     * unknown, and an unknown outcome must be reported as pending rather than surfacing as an
-     * error the payer would retry. Only a refusal from the allowlist in {@see refused()} proves
-     * nothing was charged.
+     * @param  list<class-string<PaymentEvent>>  $unannounced  The charge events not yet dispatched successfully.
      */
-    private function attemptCharge(PaymentGatewayInterface $gateway, ChargeRequest $request): PaymentResult
+    private function announce(HostedFieldsSession $session, PaymentResult $result, bool $answered, array $unannounced): void
     {
-        try {
-            return $gateway->charge($request);
-        } catch (Throwable $throwable) {
-            return $this->unansweredCharge($throwable);
+        $remaining = array_values(array_filter(
+            $unannounced,
+            fn (string $event): bool => ! $this->dispatched($this->chargeEvent($event, $session, $result, $answered), $session),
+        ));
+
+        if ($remaining === $unannounced) {
+            return;
         }
+
+        $this->storeOutcome($session, $result, $answered, $remaining);
+    }
+
+    /**
+     * Build one of the events that announce a charge.
+     *
+     * @param  class-string<PaymentEvent>  $event
+     */
+    private function chargeEvent(string $event, HostedFieldsSession $session, PaymentResult $result, bool $answered): ?PaymentEvent
+    {
+        return match ($event) {
+            PaymentCharged::class => new PaymentCharged($session->gateway, $session->reference, $session->money, $result),
+            HostedFieldsCharged::class => new HostedFieldsCharged($session->gateway, $session->id, $session->reference, $session->money, $result, $answered),
+            default => null,
+        };
+    }
+
+    /**
+     * Dispatch an event, reporting whether it went through.
+     *
+     * A listener's exception is logged and swallowed: the charge it announces already has a
+     * stored outcome, which the payer must get whatever a listener does. The caller keeps the
+     * event owed so the next pay call for the session dispatches it again.
+     */
+    private function dispatched(?PaymentEvent $event, HostedFieldsSession $session): bool
+    {
+        if (! $event instanceof PaymentEvent || ! $this->events instanceof EventDispatcher) {
+            return true;
+        }
+
+        try {
+            $this->events->dispatch($event);
+        } catch (Throwable $throwable) {
+            $this->logger?->error('gateway.hosted_fields.listener_failed', [
+                'event' => class_basename($event),
+                'session' => $session->id,
+                'order' => $session->reference,
+                'exception' => $throwable,
+            ]);
+
+            return false;
+        }
+
+        return true;
     }
 
     /**
@@ -687,9 +784,11 @@ final readonly class HostedFieldsCheckout
     }
 
     /**
-     * The stored outcome of this session's charge, or null when it has not been charged.
+     * The stored outcome of this session's charge, after dispatching any charge event it still owes.
+     *
+     * Returns null when the session has not been charged.
      */
-    private function storedOutcome(HostedFieldsSession $session): ?PaymentResult
+    private function replay(HostedFieldsSession $session): ?PaymentResult
     {
         $stored = Value::array($this->cache->get($this->key($session, 'outcome')));
         $status = PaymentStatus::tryFrom(Value::string($stored['status'] ?? null));
@@ -698,13 +797,22 @@ final readonly class HostedFieldsCheckout
             return null;
         }
 
-        return new PaymentResult(
+        $result = new PaymentResult(
             success: ($stored['success'] ?? false) === true,
             status: $status,
             transactionId: Value::nullableString($stored['transactionId'] ?? null),
             code: Value::nullableString($stored['code'] ?? null),
             message: Value::nullableString($stored['message'] ?? null),
         );
+        $owed = Value::array($stored['unannounced'] ?? null);
+        $unannounced = array_values(array_filter(
+            self::CHARGE_EVENTS,
+            static fn (string $event): bool => in_array($event, $owed, true),
+        ));
+
+        $this->announce($session, $result, ($stored['answered'] ?? false) === true, $unannounced);
+
+        return $result;
     }
 
     /**

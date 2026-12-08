@@ -17,8 +17,12 @@ use Hyprpay\Payments\Domain\ValueObject\Money;
  * report: a charge whose answer was lost, carried here as a {@see PaymentStatus::Pending}
  * result. Treat a pending outcome as "may have been charged" and settle it before taking another
  * payment for the order: look it up by the order reference, or cancel it with a timeout void or
- * reversal keyed on the session id, which the charge carried as its merchant transaction id. A
- * replayed pay call for the same session does not emit it again.
+ * reversal keyed on the session id, which the charge carried as its merchant transaction id.
+ *
+ * It is dispatched only while `gateway.events.enabled` is on, after the outcome is stored. A
+ * replayed pay call for the same session does not emit it again, unless a listener threw the
+ * last time: the error is logged and the event is dispatched again on the next pay call for the
+ * session, until it goes through. A listener must therefore tolerate seeing it twice.
  */
 final readonly class HostedFieldsCharged implements PaymentEvent
 {
@@ -28,6 +32,7 @@ final readonly class HostedFieldsCharged implements PaymentEvent
      * @param  string  $orderReference  Merchant order reference the session was started for.
      * @param  Money  $money  Amount and currency charged, as fixed by the session.
      * @param  PaymentResult  $result  Outcome of the charge; Pending when the gateway's answer was lost.
+     * @param  bool  $answered  Whether the gateway driver returned a result for the charge. When true, a {@see PaymentCharged} event was dispatched for the same charge; when false (the answer was lost, or the request was refused with an error) this event is the only one.
      */
     public function __construct(
         public GatewayName $gateway,
@@ -35,6 +40,7 @@ final readonly class HostedFieldsCharged implements PaymentEvent
         public string $orderReference,
         public Money $money,
         public PaymentResult $result,
+        public bool $answered,
     ) {}
 
     /**

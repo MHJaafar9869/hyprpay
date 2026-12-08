@@ -88,6 +88,18 @@ final readonly class PaymentGatewayFactory
     }
 
     /**
+     * The same factory, building drivers that dispatch no payment events.
+     *
+     * For a caller that dispatches the events itself once it has recorded the operation's
+     * outcome, so that a failing listener cannot turn an operation the gateway completed into an
+     * error. The drivers it builds keep the logging decorator, and raise none of their own events.
+     */
+    public function withoutEvents(): self
+    {
+        return new self($this->http, $this->credentialResolver, null, $this->logger);
+    }
+
+    /**
      * Build the bare CyberSource driver, without the event-dispatching or logging decorators.
      *
      * The decorators proxy only {@see PaymentGatewayInterface}, so the CyberSource-specific

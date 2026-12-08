@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Hyprpay\Payments\Domain\Enum\GatewayName;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
+use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
 use Hyprpay\Payments\Domain\Event\PaymentCaptured;
 use Hyprpay\Payments\Domain\Event\PaymentRefunded;
 use Hyprpay\Payments\Domain\Event\WebhookReceived;
@@ -82,4 +83,28 @@ it('logs the verification flag for a webhook event', function (): void {
         ->and($context['verified'])->toBeTrue()
         ->and($context['transaction'])->toBe('WT-1')
         ->and($context['status'])->toBe('captured');
+});
+
+it('logs a hosted fields charge with its order, session, amount and outcome', function (): void {
+    $logger = new RecordingLogger;
+
+    (new LoggingPaymentEventListener($logger))->handle(new HostedFieldsCharged(
+        GatewayName::CybersourceUnifiedCheckout,
+        'session-1',
+        'ORD-1',
+        Money::minor(25000, 'USD'),
+        new PaymentResult(false, PaymentStatus::Pending, code: 'outcome_unknown'),
+        answered: false,
+    ));
+
+    expect($logger->records[0]['context'])->toMatchArray([
+        'event' => 'HostedFieldsCharged',
+        'gateway' => 'cybersource_uc',
+        'order' => 'ORD-1',
+        'session' => 'session-1',
+        'amount' => '250.00',
+        'currency' => 'USD',
+        'status' => 'pending',
+        'success' => false,
+    ]);
 });

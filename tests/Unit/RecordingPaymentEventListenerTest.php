@@ -6,6 +6,7 @@ use Hyprpay\Payments\Domain\Enum\GatewayName;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Enum\WalletType;
 use Hyprpay\Payments\Domain\Event\DccRateQuoted;
+use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
 use Hyprpay\Payments\Domain\Event\InstrumentVaulted;
 use Hyprpay\Payments\Domain\Event\PayerAuthenticationEnrolled;
 use Hyprpay\Payments\Domain\Event\PayerAuthenticationSetUp;
@@ -268,4 +269,40 @@ it('records a failed authentication leg as failed', function (): void {
 
     expect($activity->records[0]->status)->toBe(PaymentStatus::Failed)
         ->and($activity->records[0]->success)->toBeFalse();
+});
+
+it('records a hosted fields charge the driver did not answer, keyed by its session', function (): void {
+    $activity = new InMemoryPaymentActivity;
+
+    (new RecordingPaymentEventListener($activity))->handle(new HostedFieldsCharged(
+        GatewayName::CybersourceUnifiedCheckout,
+        'session-1',
+        'ORD-1',
+        Money::minor(25000, 'USD'),
+        new PaymentResult(false, PaymentStatus::Pending, code: 'outcome_unknown'),
+        answered: false,
+    ));
+
+    expect($activity->records)->toHaveCount(1)
+        ->and($activity->records[0]->operation)->toBe('HostedFieldsCharged')
+        ->and($activity->records[0]->status)->toBe(PaymentStatus::Pending)
+        ->and($activity->records[0]->success)->toBeFalse()
+        ->and($activity->records[0]->orderReference)->toBe('ORD-1')
+        ->and($activity->records[0]->reference)->toBe('session-1')
+        ->and($activity->records[0]->amountMinor)->toBe(25000);
+});
+
+it('does not record a hosted fields charge again when PaymentCharged already recorded it', function (): void {
+    $activity = new InMemoryPaymentActivity;
+
+    (new RecordingPaymentEventListener($activity))->handle(new HostedFieldsCharged(
+        GatewayName::CybersourceUnifiedCheckout,
+        'session-1',
+        'ORD-1',
+        Money::minor(25000, 'USD'),
+        new PaymentResult(true, PaymentStatus::Captured, 'txn_1'),
+        answered: true,
+    ));
+
+    expect($activity->records)->toBe([]);
 });

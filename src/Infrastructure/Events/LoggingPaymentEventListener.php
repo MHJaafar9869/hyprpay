@@ -6,6 +6,7 @@ namespace Hyprpay\Payments\Infrastructure\Events;
 
 use Hyprpay\Payments\Domain\Event\AuthorizationReversed;
 use Hyprpay\Payments\Domain\Event\CheckoutSessionCreated;
+use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
 use Hyprpay\Payments\Domain\Event\InstrumentVaulted;
 use Hyprpay\Payments\Domain\Event\PayerAuthenticationEciRejected;
 use Hyprpay\Payments\Domain\Event\PaymentCaptured;
@@ -58,6 +59,7 @@ final readonly class LoggingPaymentEventListener
         return match (true) {
             $event instanceof CheckoutSessionCreated => ['order' => $event->orderReference, 'reference' => $event->session->reference],
             $event instanceof PaymentCharged => ['order' => $event->orderReference, ...$this->outcome($event->result)],
+            $event instanceof HostedFieldsCharged => ['order' => $event->orderReference, 'session' => $event->sessionId, 'amount' => $event->money->toDecimalString(), 'currency' => $event->money->currency, ...$this->outcome($event->result)],
             $event instanceof PaymentCaptured => ['authorization' => $event->transactionId, 'order' => $event->orderReference, ...$this->outcome($event->result)],
             $event instanceof PaymentVoided => ['authorization' => $event->transactionId, 'order' => $event->orderReference, ...$this->outcome($event->result)],
             $event instanceof AuthorizationReversed => ['authorization' => $event->transactionId, 'order' => $event->orderReference, ...$this->outcome($event->result)],
