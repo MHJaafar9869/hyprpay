@@ -301,8 +301,9 @@ final readonly class HostedFieldsCheckout
      * The charge is sent with the session id as the idempotency key and merchant transaction id.
      * When the gateway refuses the request outright (an HTTP 4xx other than 408) the outcome is
      * failed. When the answer is lost (a timeout, a 5xx, or any other error once the request may
-     * have left) the outcome is {@see PaymentStatus::Pending}: reconcile it by the session id
-     * before taking another payment. The first outcome is announced with
+     * have left) the outcome is {@see PaymentStatus::Pending}: settle it before taking another
+     * payment, by looking it up with the order reference or by a timeout void or reversal keyed on
+     * the session id. The first outcome is announced with
      * {@see HostedFieldsCharged}; the driver's own {@see PaymentCharged} still fires for an
      * answered charge.
      *

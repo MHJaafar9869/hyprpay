@@ -137,6 +137,16 @@ All `env()` reads. Every key below.
 | `logging.days` | `GATEWAY_LOG_DAYS` | `14` | Retention (days) for the dedicated `hyprpay` channel. |
 | `logging.level` | `GATEWAY_LOG_LEVEL` | `debug` | Minimum level for the dedicated `hyprpay` channel. |
 
+### `hosted_fields.*`: hosted card fields (CyberSource Microform)
+| Key | Env var | Default | Meaning |
+|---|---|---|---|
+| `hosted_fields.secret` | `GATEWAY_HOSTED_FIELDS_SECRET` | `null` | Secret the HS256 client-token key is derived from. Empty: the application key (`app.key`) is used. |
+| `hosted_fields.ttl` | `GATEWAY_HOSTED_FIELDS_TTL` | `1800` | Seconds a session and its client token stay valid. |
+| `hosted_fields.cache` | `GATEWAY_HOSTED_FIELDS_CACHE_STORE` | `null` | Cache store for 3-D Secure results, pay outcomes, pay locks and the origins with live sessions. Must be shared and support atomic locks. `null`: default store. |
+| `hosted_fields.routes.enabled` | `GATEWAY_HOSTED_FIELDS_ROUTES` | `false` | Mount the browser routes (`context`, `payer-auth/setup`, `payer-auth/enroll`, `payer-auth/validate`, `pay`, plus `OPTIONS` for CORS). |
+| `hosted_fields.routes.prefix` | `GATEWAY_HOSTED_FIELDS_PREFIX` | `hyprpay/hosted-fields` | URL prefix of the routes. Keep it out of the app's own `config/cors.php` paths. |
+| `hosted_fields.routes.middleware` | none | `['throttle:60,1']` | Host middleware run before `AuthenticateHostedFieldsSession`. Never the `web` group (sessions and CSRF). |
+
 ### `gateways.{key}.*` — per-gateway credentials (fallback)
 Read by `ConfigCredentialResolver` when no explicit `GatewayCredentials` are passed. Host resolution in `GatewayCredentials::fromConfig()`: explicit `host` if present, else `test_host` (test mode) / `live_host` (live), falling back to the CyberSource sandbox/live hostnames. `shared_secret` is the only field required for `isComplete()`; it is the base64 REST shared secret (base64-decoded before HMAC signing). To source credentials dynamically (DB, vault, per-tenant), pass them explicitly to the factory or bind a custom `CredentialResolver`.
 

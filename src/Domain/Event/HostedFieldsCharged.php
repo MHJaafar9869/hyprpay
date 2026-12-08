@@ -15,9 +15,10 @@ use Hyprpay\Payments\Domain\ValueObject\Money;
  * Listen for this to record a hosted fields payment against the order it was started for. It
  * fires for every outcome, including the one the ordinary {@see PaymentCharged} event cannot
  * report: a charge whose answer was lost, carried here as a {@see PaymentStatus::Pending}
- * result. Treat a pending outcome as "may have been charged": reconcile it by the session id
- * (sent as the charge's merchant transaction id) before taking another payment for the order.
- * A replayed pay call for the same session does not emit it again.
+ * result. Treat a pending outcome as "may have been charged" and settle it before taking another
+ * payment for the order: look it up by the order reference, or cancel it with a timeout void or
+ * reversal keyed on the session id, which the charge carried as its merchant transaction id. A
+ * replayed pay call for the same session does not emit it again.
  */
 final readonly class HostedFieldsCharged implements PaymentEvent
 {

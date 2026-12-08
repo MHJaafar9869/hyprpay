@@ -221,6 +221,134 @@ flag is set to `false` and a `PayerAuthenticationEciRejected` event is dispatche
 never carries a spurious liability shift into the charge. A pending step-up challenge (no final
 ECI yet) and a response with no ECI at all are left untouched.
 
+## Hosted card fields (CyberSource Microform)
+
+Hosted card fields let you render the card number and security code as CyberSource Microform
+fields on your own checkout page, while the payer's browser runs 3-D Secure and the charge
+through a few package routes. The browser authenticates with a short-lived client token that
+your server mints; your gateway credentials never reach the page. CyberSource Unified Checkout
+is the only gateway that supports it; any other gateway is refused with
+`UnsupportedOperationException`.
+
+> **PCI scope.** Your page controls the payment form even though the card number and security
+> code stay inside CyberSource iframes. That usually moves you from SAQ A to SAQ A-EP. Confirm
+> it with your acquirer before you build.
+
+### 1. Start a session on your server
+
+```php
+use Hyprpay\Payments\Domain\Command\HostedFieldsSessionRequest;
+use Hyprpay\Payments\Domain\ValueObject\Money;
+use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
+
+public function checkout(Order $order, HostedFieldsCheckout $hostedFields): View
+{
+    $issued = $hostedFields->start(new HostedFieldsSessionRequest(
+        reference: $order->number,
+        money: Money::minor($order->total_minor, $order->currency),
+        origin: 'https://shop.example.com',              // the page that renders the fields
+        returnUrl: 'https://shop.example.com/3ds/return', // where the issuer returns a challenged payer
+    ));
+
+    return view('checkout', ['fields' => $issued->toArray()]);
+}
+```
+
+`toArray()` gives the page `client_token`, `capture_context`, `client_library`,
+`client_library_integrity` and `expires_at`. Everything the payment depends on (reference,
+amount, currency, capture flag, whether 3-D Secure is required, the return URL and the origin)
+is signed into the client token. The routes read it from there and never from the request
+body, so the page cannot change what is charged.
+
+The session also needs:
+
+- a signing secret: `GATEWAY_HOSTED_FIELDS_SECRET`, or the application key when it is empty;
+- a cache store shared by every web server that supports atomic locks
+  (`GATEWAY_HOSTED_FIELDS_CACHE_STORE`, default store when empty);
+- the routes switched on: `GATEWAY_HOSTED_FIELDS_ROUTES=true`. They are off by default.
+
+### 2. Call the routes from the page
+
+Every call is a `POST` with a JSON body, the header `Authorization: Bearer <client_token>`, and
+the browser's own `Origin`, which must equal the session's origin. Paths are relative to
+`gateway.hosted_fields.routes.prefix` (default `/hyprpay/hosted-fields`).
+
+| Route | Body | Answer `data` |
+| --- | --- | --- |
+| `/context` | none | a fresh `capture_context`, `client_library`, `client_library_integrity` |
+| `/payer-auth/setup` | `transient_token` | `access_token`, `reference_id`, `device_data_collection_url` |
+| `/payer-auth/enroll` | `transient_token`, optional `reference_id`, `device`, `bill_to`, `device_fingerprint_id` | `authenticated`, `challenge_required`, and `step_up_url` + `access_token` for a challenge |
+| `/payer-auth/validate` | `transient_token` | `authenticated` |
+| `/pay` | `transient_token`, optional `bill_to`, `device_fingerprint_id` | `status`, `pending`, `reference`, `transaction_id`, `reason_code`, `message` |
+
+`device` takes `color_depth`, `java_enabled`, `javascript_enabled`, `language`,
+`screen_height`, `screen_width`, `time_zone` and `challenge_window_size`; the server adds the
+IP address, user agent and `Accept` header itself. `bill_to` takes `first_name`, `last_name`,
+`email`, `phone_number`, `address1`, `address2`, `locality`, `administrative_area`,
+`postal_code` and a two-letter `country`.
+
+The usual order is: render Microform with the capture context, tokenize the card, set up 3-D
+Secure, enroll, show the challenge when `challenge_required` is true, validate after it, then
+pay. Send the same `bill_to` to enroll and pay.
+
+### What the server enforces
+
+- **3-D Secure proof.** A charge carries only the 3-D Secure result the server itself received
+  from CyberSource for that exact transient token. Cryptogram fields posted by the browser are
+  never read. Validation uses the authentication id the server got at enrollment. With
+  `requirePayerAuth` on (the default), paying without a successful result is refused with
+  `payer_auth_required` or `payer_auth_failed`. Turn it off only when your CyberSource account
+  does not run 3-D Secure.
+- **One charge per session.** `pay` holds a lock, sends the session id as the idempotency key
+  and merchant transaction id, and stores the outcome. A second call while the first is running
+  gets `in_progress`; any later call replays the first answer. A declined card needs a new
+  session to try again.
+- **Unknown outcomes are pending.** When the gateway's answer is lost (a timeout or a 5xx), the
+  outcome is stored and answered as `202` with `payment_pending`. Do not offer another payment.
+  Reconcile it by the order reference with `findSuccessfulTransactionByReference`, or cancel it
+  blind with `timeoutVoid` / `timeoutReversal` using the session id, which the charge carried as
+  its merchant transaction id.
+
+### Answers and error codes
+
+A refusal is `{"success": false, "code": "...", "message": "..."}`:
+
+| `code` | HTTP | Meaning |
+| --- | --- | --- |
+| `session_invalid` | 401 | No token, or a forged or altered one. Start a new session. |
+| `session_expired` | 401 | The session's time ran out (`GATEWAY_HOSTED_FIELDS_TTL`, 30 minutes by default). Start a new session. |
+| `origin_not_allowed` | 403 | The page's origin is not the session's origin. |
+| `invalid_request` | 422 | A body field is missing or malformed; the message names it. |
+| `payer_auth_required` | 409 | Pay or validate came before a successful enrollment for this card. |
+| `payer_auth_failed` | 422 | 3-D Secure did not succeed for this card. |
+| `in_progress` | 409 | A charge for this session is already running. |
+| `gateway_error` | 502 | CyberSource could not complete the step. |
+| `gateway_unsupported` | 422 | The session's gateway does not support hosted fields. |
+
+`/pay` answers `200` when the charge is authorized or captured, `402` with `payment_declined` or
+`payment_failed` when it is not, and `202` with `payment_pending` when the outcome is unknown.
+
+### CORS and middleware
+
+The routes answer CORS themselves, for one origin at a time: a successful call lets the
+session's origin read the answer, and a preflight (which carries no token) is answered only for
+an origin that a live session was started for. Keep the prefix out of your application's own
+`config/cors.php` paths so the two do not overlap. The host middleware defaults to
+`throttle:60,1`; never add the `web` group, whose session and CSRF checks would refuse these
+calls.
+
+### Recording the payment
+
+Listen for `HostedFieldsCharged`. It fires once per session with the session id, the order
+reference, the amount and the `PaymentResult`, including a `Pending` result when the answer was
+lost. The ordinary `PaymentCharged` event still fires for an answered charge. Treat your
+gateway webhooks, not the browser, as the record of truth.
+
+You can also call `HostedFieldsCheckout` from your own controllers instead of the package routes:
+verify the token with `HostedFieldsTokens::verify($token, $request->header('Origin'))` and pass
+the returned session to `context`, `setupPayerAuth`, `enrollPayerAuth`, `validatePayerAuth`
+and `pay`.
+
 ## Installments
 
 Split a charge into issuer-funded installments (common across MENA, LATAM, and Turkey) by
