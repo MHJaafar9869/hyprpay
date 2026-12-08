@@ -124,8 +124,12 @@ The ledger changes only when money is taken or released:
 - A void or reversal that succeeded sets the row of the transaction it releases to `Voided` or
   `Reversed`, and keeps its amount, when the row is still authorized, or when it voids a sale
   captured in one step. A release of what was left after a partial capture leaves the row
-  `Captured`, since that money was taken. The released amount is not compared, so a driver that
-  releases only part of a hold (PayTabs) reads `Reversed` while the rest is still held.
+  `Captured`, since that money was taken. A void that cancels a capture before it settles also
+  leaves the row `Captured`, because the amounts cannot tell a cancelled capture from what was left
+  after a partial one. The released amount is not compared, so a driver that releases only part of
+  a hold (PayTabs) reads `Reversed` while the rest is still held. A capture answered pending does
+  not move the row either, so a hold released after one reads `Voided` or `Reversed`, though that
+  capture may still take the money.
 - A refund, a webhook, and any event that is pending or whose outcome is unknown leave the ledger
   alone. Refunds stay in `payment_attempts`.
 

@@ -338,8 +338,8 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
      * Set the ledger row of the transaction a void or reversal released (the record's `reference`) to Voided or Reversed.
      *
      * The amount stays: it is what the authorization or sale held or took. A release of a
-     * transaction the ledger has no row for opens none. A release that did not free all of the row
-     * leaves it alone ({@see releasesWholeRow()}).
+     * transaction the ledger has no row for opens none. Whether the release frees the row at all
+     * is decided by {@see releasesRow()}.
      *
      * @param  int|null  $invoiceId  The record's invoice.
      */
@@ -347,7 +347,7 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
     {
         $payment = $this->findPayment($db, $record, $record->reference);
 
-        if (blank($payment) || ! $this->releasesWholeRow($db, $record, $payment)) {
+        if (blank($payment) || ! $this->releasesRow($db, $record, $payment)) {
             return;
         }
 
@@ -365,9 +365,15 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
      * reversal released what was left of the hold after a partial capture, and the captured money
      * was still taken. A reversal never releases a Captured row.
      *
+     * Two cases read wrong, because the store sees only amounts and statuses. A void that cancels
+     * a capture before it settles leaves the row Captured: the amounts cannot tell a cancelled
+     * capture from what was left after a partial one. A capture answered Pending does not move the
+     * row, so a release after one reads the whole hold Voided or Reversed, though that capture may
+     * still take the money.
+     *
      * @param  array<mixed>  $payment  The ledger row.
      */
-    private function releasesWholeRow(ConnectionInterface $db, PaymentActivityRecord $record, array $payment): bool
+    private function releasesRow(ConnectionInterface $db, PaymentActivityRecord $record, array $payment): bool
     {
         return match ($payment['status'] ?? null) {
             PaymentStatus::Authorized->value => true,
@@ -379,8 +385,9 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
     /**
      * Whether the store holds a successful capture of the given authorization or sale.
      *
-     * A refused or pending capture attempt took no money, so it does not make a later void of the
-     * sale a release of what was left after a capture.
+     * A refused capture took no money, so it does not make a later void of the sale a release of
+     * what was left after a capture. A capture answered Pending with `success` true does count: it
+     * may still take the money, so the row is kept Captured.
      */
     private function hasRecordedCapture(ConnectionInterface $db, PaymentActivityRecord $record, string $transactionReference): bool
     {
