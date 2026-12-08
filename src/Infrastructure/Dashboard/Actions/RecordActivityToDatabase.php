@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace Hyprpay\Payments\Infrastructure\Dashboard\Actions;
 
 use Hyprpay\Payments\Domain\Contract\RecordsPaymentActivity;
+use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Http\ApiResponse;
 use Hyprpay\Payments\Domain\Result\PaymentActivityRecord;
 use Hyprpay\Payments\Infrastructure\Support\Value;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\ConnectionResolverInterface;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Carbon;
 use Throwable;
 
@@ -30,6 +32,14 @@ use Throwable;
  * did not give. Its order stays unpaid, with its status Pending, until a later result for the same
  * order reference takes the money. A refund, void or reversal records no payment either, and
  * leaves the paid status as it found it. Once paid, an order stays paid.
+ *
+ * A capture of a hold the store already recorded as a payment records no second payment
+ * ({@see capturesRecordedAuthorization()}). The authorization's row already counts that money, and
+ * a capture, partial or full, takes it from the hold rather than adding to it. So an authorization
+ * of 100 captured as 60 and then 40 leaves one payment of 100. The capture moves its order to
+ * Captured but keeps the amount the authorization set. A capture with no recorded authorization
+ * behind it (one authorized on a hosted checkout page, say) still records its own payment and marks
+ * its order paid.
  *
  * Best-effort: any database failure (a missing table, a dropped connection) is swallowed so
  * that capturing activity can never break the payment flow that produced it.
@@ -53,11 +63,13 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
             $this->connection()->transaction(function (ConnectionInterface $db) use ($record): void {
                 $now = Carbon::now();
                 $paid = $record->isPaid();
-                $invoiceId = $this->upsertInvoice($db, $record, $paid, $now);
+                $existing = $this->findInvoice($db, $record);
+                $settlesRecordedHold = $this->capturesRecordedAuthorization($db, $record, $existing);
+                $invoiceId = $this->upsertInvoice($db, $record, $existing, $paid, $settlesRecordedHold, $now);
 
                 $db->table($this->table('payment_attempts'))->insert($this->attemptRow($record, $invoiceId, $now));
 
-                if ($paid) {
+                if ($paid && ! $settlesRecordedHold) {
                     $db->table($this->table('payments'))->insert($this->paymentRow($record, $invoiceId, $now));
                 }
 
@@ -70,13 +82,77 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
     }
 
     /**
+     * The invoice a record folds into (by gateway + order reference), or null when there is none yet.
+     *
+     * Records without an order reference have no invoice.
+     *
+     * @return array<array-key, mixed>|null The invoice row's columns.
+     */
+    private function findInvoice(ConnectionInterface $db, PaymentActivityRecord $record): ?array
+    {
+        if (! filled($record->orderReference)) {
+            return null;
+        }
+
+        $existing = $db->table($this->table('invoices'))
+            ->where('gateway', $record->gateway->value)
+            ->where('invoice_number', $record->orderReference)
+            ->first();
+
+        return $existing === null ? null : (array) $existing;
+    }
+
+    /**
+     * Whether the record captures a hold the store already recorded as a payment.
+     *
+     * It does when it is a capture and the same gateway has a payment with status Authorized for
+     * either the authorization it captures (the capture's `reference` is that authorization's
+     * transaction id) or its order's invoice. Either match is enough: a capture may be sent without
+     * an order reference, and a driver may give the authorization a different id from the one its
+     * capture addresses. A sale (a charge captured in the same call) is never captured again, so
+     * only an Authorized payment is looked for. That also keeps two partial captures of a hold the
+     * store never saw from counting the first capture as the hold.
+     *
+     * @param  array<array-key, mixed>|null  $invoice  The record's invoice row, or null when it has none yet.
+     */
+    private function capturesRecordedAuthorization(ConnectionInterface $db, PaymentActivityRecord $record, ?array $invoice): bool
+    {
+        if ($record->operation !== 'PaymentCaptured') {
+            return false;
+        }
+
+        $matches = array_filter([
+            'transaction_reference' => $record->reference,
+            'invoice_id' => $invoice === null ? null : Value::int($invoice['id']),
+        ], filled(...));
+
+        if ($matches === []) {
+            return false;
+        }
+
+        return $db->table($this->table('payments'))
+            ->where('gateway', $record->gateway->value)
+            ->where('status', PaymentStatus::Authorized->value)
+            ->where(function (Builder $query) use ($matches): void {
+                foreach ($matches as $column => $value) {
+                    $query->orWhere($column, $value);
+                }
+            })
+            ->exists();
+    }
+
+    /**
      * Fold a record into its invoice (by gateway + order reference), returning the invoice id.
      *
-     * Records without an order reference are not grouped into an invoice.
+     * Records without an order reference are not grouped into an invoice. A capture of a hold the
+     * store already recorded as a payment keeps the invoice's amount, currency and scale, which the
+     * authorization set: the capture's own amount may be only part of the hold.
      *
+     * @param  array<array-key, mixed>|null  $existing  The record's invoice row, or null when it has none yet ({@see findInvoice()}).
      * @param  bool  $paid  Whether the record took the payer's money ({@see PaymentActivityRecord::isPaid()}).
+     * @param  bool  $settlesRecordedHold  Whether the record captures a recorded authorization ({@see capturesRecordedAuthorization()}).
      */
-    private function upsertInvoice(ConnectionInterface $db, PaymentActivityRecord $record, bool $paid, Carbon $now): ?int
+    private function upsertInvoice(ConnectionInterface $db, PaymentActivityRecord $record, ?array $existing, bool $paid, bool $settlesRecordedHold, Carbon $now): ?int
     {
         if (! filled($record->orderReference)) {
             return null;
@@ -84,28 +160,24 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
 
         $invoices = $db->table($this->table('invoices'));
 
-        $existing = $invoices->where('gateway', $record->gateway->value)
-            ->where('invoice_number', $record->orderReference)
-            ->first();
-
         if ($existing !== null) {
-            $current = (array) $existing;
-            $invoicePaid = ($current['paid_status'] ?? null) === 'paid' || $paid;
+            $invoicePaid = ($existing['paid_status'] ?? null) === 'paid' || $paid;
             $status = $record->status?->value;
+            $amount = $settlesRecordedHold ? null : $record;
 
-            $invoices->where('id', Value::int($current['id']))->update([
-                'reference_number' => $record->reference ?? $current['reference_number'],
-                'status' => $status ?? $current['status'],
+            $invoices->where('id', Value::int($existing['id']))->update([
+                'reference_number' => $record->reference ?? $existing['reference_number'],
+                'status' => $status ?? $existing['status'],
                 'paid_status' => $invoicePaid ? 'paid' : 'unpaid',
-                'amount_minor' => $record->amountMinor ?? $current['amount_minor'],
-                'currency' => $record->currency ?? $current['currency'],
-                'scale' => $record->scale ?? $current['scale'],
-                'attempts_count' => Value::int($current['attempts_count'] ?? 0) + 1,
+                'amount_minor' => $amount->amountMinor ?? $existing['amount_minor'],
+                'currency' => $amount->currency ?? $existing['currency'],
+                'scale' => $amount->scale ?? $existing['scale'],
+                'attempts_count' => Value::int($existing['attempts_count'] ?? 0) + 1,
                 'last_activity_at' => $now,
                 'updated_at' => $now,
             ]);
 
-            return Value::int($current['id']);
+            return Value::int($existing['id']);
         }
 
         return (int) $invoices->insertGetId([

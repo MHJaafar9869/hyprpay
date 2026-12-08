@@ -549,6 +549,64 @@ it('keeps a void or reversal CyberSource answered as it was', function (Closure 
     'a declined void' => [unknownOutcomeVoidCalls()['void'][0], 'DECLINED', PaymentStatus::Declined],
 ]);
 
+/**
+ * The 2xx answers that carry no CyberSource status, each as the client that gives it.
+ *
+ * @return array<string, array{Closure(): HttpClient}>
+ */
+function unknownOutcomeStatuslessAnswers(): array
+{
+    return [
+        'an empty JSON object' => [static fn (): HttpClient => (new FakeHttpClient)->queueJson([], 201)],
+        'an id and no status' => [static fn (): HttpClient => (new FakeHttpClient)->queueJson(['id' => 'tx_9'], 201)],
+        'an empty body' => [static fn (): HttpClient => (new FakeHttpClient)->queueBody('', 200)],
+    ];
+}
+
+it('holds a void or reversal answered 2xx with no status as pending with an unknown outcome', function (Closure $call, Closure $answer): void {
+    $result = $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $answer()));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->outcomeUnknown)->toBeTrue()
+        ->and($result->success)->toBeFalse()
+        ->and($result->message)->toContain('may still have been processed');
+})->with(unknownOutcomeVoidCalls())->with(unknownOutcomeStatuslessAnswers());
+
+it('holds a money call answered 2xx with no status as pending with an unknown outcome', function (Closure $call, Closure $answer): void {
+    $result = $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $answer()));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->outcomeUnknown)->toBeTrue()
+        ->and($result->success)->toBeFalse()
+        ->and($result->message)->toContain('may still have been processed');
+})->with(unknownOutcomeMoneyCalls())->with(unknownOutcomeStatuslessAnswers());
+
+it('holds a refund or funds transfer answered 2xx with no status as pending with an unknown outcome', function (Closure $call, Closure $answer): void {
+    $result = $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $answer()));
+
+    expect($result->status)->toBe(PaymentStatus::Pending)
+        ->and($result->outcomeUnknown)->toBeTrue()
+        ->and($result->success)->toBeFalse()
+        ->and($result->message)->toContain('may still have been processed');
+})->with(unknownOutcomeRefundAndTransferCalls())->with(unknownOutcomeStatuslessAnswers());
+
+it('keeps a money call answered with a status the driver does not recognize as before', function (Closure $call, PaymentStatus $expected, bool $success): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'tx_9', 'status' => 'NOT_A_KNOWN_STATUS'], 201);
+
+    $result = $call(new CybersourceUnifiedCheckoutGateway(testCredentials(), $http));
+
+    expect($result->status)->toBe($expected)
+        ->and($result->success)->toBe($success)
+        ->and($result->outcomeUnknown)->toBeFalse();
+})->with([
+    'a charge' => [unknownOutcomeMoneyCalls()['charge'][0], PaymentStatus::Failed, false],
+    'a capture' => [unknownOutcomeMoneyCalls()['capture'][0], PaymentStatus::Failed, false],
+    'a credit' => [unknownOutcomeMoneyCalls()['credit'][0], PaymentStatus::Refunded, true],
+    'a refund' => [unknownOutcomeRefundAndTransferCalls()['refund'][0], PaymentStatus::Refunded, true],
+    'a push' => [unknownOutcomeRefundAndTransferCalls()['push funds'][0], PaymentStatus::Failed, false],
+    'a void' => [unknownOutcomeVoidCalls()['void'][0], PaymentStatus::Voided, true],
+]);
+
 it('keeps the ids CyberSource sent on a funds transfer with no outcome', function (): void {
     $http = (new FakeHttpClient)->queueJson([
         'id' => 'oct_9',

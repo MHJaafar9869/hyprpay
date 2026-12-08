@@ -4,6 +4,12 @@ declare(strict_types=1);
 
 use Hyprpay\Payments\Domain\Command\ChargeRequest;
 use Hyprpay\Payments\Domain\Command\CheckoutSessionRequest;
+use Hyprpay\Payments\Domain\Command\CreditRequest;
+use Hyprpay\Payments\Domain\Command\IncrementAuthorizationRequest;
+use Hyprpay\Payments\Domain\Command\PullFundsRequest;
+use Hyprpay\Payments\Domain\Command\PushFundsRequest;
+use Hyprpay\Payments\Domain\Command\TimeoutVoidRequest;
+use Hyprpay\Payments\Domain\Http\HttpRequest;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\CybersourceUnifiedCheckoutGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\Fawry\FawryGateway;
@@ -44,6 +50,65 @@ it('omits the CyberSource idempotency header when no key or order reference is g
     cybersourceWith($http)->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(1000, 'USD')));
 
     expect($http->lastRequest()?->header('v-c-idempotency-id'))->toBeNull();
+});
+
+/**
+ * The idempotency key each request a fake CyberSource client recorded was sent with.
+ *
+ * @return list<string|null>
+ */
+function idempotencyKeysSent(FakeHttpClient $http): array
+{
+    return array_map(static fn (HttpRequest $request): ?string => $request->header('v-c-idempotency-id'), $http->recorded());
+}
+
+it('never sends a timeout void or reversal under the key of the transfer it undoes', function (): void {
+    $http = new FakeHttpClient;
+    $gateway = cybersourceWith($http);
+
+    $gateway->pushFunds(new PushFundsRequest(money: Money::minor(1000, 'USD'), cardNumber: '4111111111111111', merchantTransactionId: 'mtid-1'));
+    $gateway->timeoutVoid(new TimeoutVoidRequest(merchantTransactionId: 'mtid-1'));
+    $gateway->timeoutReversal(new TimeoutVoidRequest(merchantTransactionId: 'mtid-1'));
+    $gateway->timeoutVoid(new TimeoutVoidRequest(merchantTransactionId: 'mtid-1', idempotencyKey: 'own-key'));
+
+    expect(idempotencyKeysSent($http))->toBe(['mtid-1', 'timeout-void:mtid-1', 'timeout-reversal:mtid-1', 'own-key']);
+});
+
+it('never sends a pull refund or reversal under the key of the pull it undoes', function (): void {
+    $http = new FakeHttpClient;
+    $gateway = cybersourceWith($http);
+
+    $gateway->pullFunds(new PullFundsRequest(money: Money::minor(1000, 'USD'), cardNumber: '4111111111111111', orderReference: 'TRANSFER-1'));
+    $gateway->refundPullFunds('aft_1', 'TRANSFER-1');
+    $gateway->reversePullFunds('aft_1', 'TRANSFER-1');
+    $gateway->refundPullFunds('aft_1', 'TRANSFER-1', 'own-key');
+
+    expect(idempotencyKeysSent($http))->toBe(['TRANSFER-1', 'refund-pull-funds:TRANSFER-1', 'reverse-pull-funds:TRANSFER-1', 'own-key']);
+});
+
+it('never sends a credit under the key of the charge on the same order', function (): void {
+    $http = new FakeHttpClient;
+    $gateway = cybersourceWith($http);
+
+    $gateway->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(10000, 'USD'), orderReference: 'ORD-1'));
+    $gateway->creditPayment(new CreditRequest(money: Money::minor(500, 'USD'), paymentInstrumentId: 'pi_1', orderReference: 'ORD-1'));
+    $gateway->creditPayment(new CreditRequest(money: Money::minor(500, 'USD'), paymentInstrumentId: 'pi_1', orderReference: 'ORD-1', idempotencyKey: 'own-key'));
+    $gateway->creditPayment(new CreditRequest(money: Money::minor(500, 'USD'), paymentInstrumentId: 'pi_1'));
+
+    expect(idempotencyKeysSent($http))->toBe(['ORD-1', 'credit:ORD-1', 'own-key', null])
+        ->and($http->recorded()[3]->replayable)->toBeFalse();
+});
+
+it('sends an increment under its own key only, never the key of the authorization or another increment', function (): void {
+    $http = new FakeHttpClient;
+    $gateway = cybersourceWith($http);
+
+    $gateway->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(10000, 'USD'), capture: false, orderReference: 'ORD-1'));
+    $gateway->incrementAuthorization(new IncrementAuthorizationRequest(transactionId: 'auth_1', additionalAmount: Money::minor(500, 'USD'), orderReference: 'ORD-1'));
+    $gateway->incrementAuthorization(new IncrementAuthorizationRequest(transactionId: 'auth_1', additionalAmount: Money::minor(500, 'USD'), orderReference: 'ORD-1'));
+    $gateway->incrementAuthorization(new IncrementAuthorizationRequest(transactionId: 'auth_1', additionalAmount: Money::minor(500, 'USD'), orderReference: 'ORD-1', idempotencyKey: 'increment:ORD-1:3'));
+
+    expect(idempotencyKeysSent($http))->toBe(['ORD-1', null, null, 'increment:ORD-1:3']);
 });
 
 it('builds an identical CyberSource charge body on repeated calls', function (): void {

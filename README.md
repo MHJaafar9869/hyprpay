@@ -57,7 +57,9 @@ built in: **CyberSource Unified Checkout**, **Fawry**, **Paymob**, **PayLink**,
   shared webhook-authorization header, Geidea HTTP Basic + HMAC-SHA256 signed requests and callbacks), so there are no heavy third-party gateway
   dependencies.
 - **Deterministic & idempotent** — request bodies are built deterministically (no
-  hidden `uniqid()`/`time()`), and write operations carry an idempotency key.
+  hidden `uniqid()`/`time()`), and a retry is deduplicated where the gateway takes an
+  idempotency key or reference. Money calls with neither are sent once by the drivers that
+  mark them.
 - **Exact money** — amounts are carried as minor units and never rounded.
 - **Statically strict** — PHPStan **level max, zero baseline**; formatted with Pint;
   refactor-checked with Rector; 370+ Pest tests.

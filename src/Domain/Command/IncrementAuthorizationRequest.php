@@ -24,7 +24,7 @@ final readonly class IncrementAuthorizationRequest
      * @param  Money  $additionalAmount  Amount to add to the existing hold — not the new total
      * @param  string|null  $reason  Why the amount increased, for the processor's records
      * @param  string|null  $orderReference  Merchant order/reference number for reconciliation
-     * @param  string|null  $idempotencyKey  Optional idempotency key so a retried increment is not applied twice
+     * @param  string|null  $idempotencyKey  Optional idempotency key so a retried increment is not applied twice. Supply a value unique to this increment (two increments need distinct keys); there is no default, and an increment without one is sent once and never re-sent after it may have reached the gateway
      */
     public function __construct(
         public string $transactionId,

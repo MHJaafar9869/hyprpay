@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hyprpay\Payments\Infrastructure\Http;
 
+use Hyprpay\Payments\Domain\Http\HttpResponse;
 use Hyprpay\Payments\Infrastructure\Support\Value;
 
 /**
@@ -50,5 +51,19 @@ final class DuplicateAnswer
         return $status === self::CONFLICT
             || ($status === self::BAD_REQUEST
                 && Value::string(data_get($body, 'reason')) === self::DUPLICATE_REQUEST_REASON);
+    }
+
+    /**
+     * Whether a response says the request duplicates one already seen, decoding its body only when
+     * the body can decide it.
+     *
+     * The rule is {@see is()}'s. Only a 400 is read from its body, so the body of any other answer,
+     * a 2xx included, is never decoded here: with no body, {@see is()} holds for a 409 alone.
+     *
+     * @param  HttpResponse  $response  The answer to read.
+     */
+    public static function isResponse(HttpResponse $response): bool
+    {
+        return self::is($response->status, $response->status === self::BAD_REQUEST ? $response->json() : []);
     }
 }
