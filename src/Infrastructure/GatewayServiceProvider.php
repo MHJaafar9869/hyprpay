@@ -52,6 +52,7 @@ use Hyprpay\Payments\Infrastructure\Support\Value;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
+use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Events\Dispatcher as EventsDispatcher;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Database\ConnectionResolverInterface;
@@ -73,6 +74,11 @@ use Psr\Log\LoggerInterface;
  */
 final class GatewayServiceProvider extends ServiceProvider
 {
+    /**
+     * Seconds a hosted fields pay lock outlives the longest the transport can take on a charge.
+     */
+    private const HOSTED_FIELDS_LOCK_MARGIN_SECONDS = 30;
+
     /**
      * Register SDK bindings: merge config and bind the HTTP client, credential
      * resolver, and the gateway factory singleton into the container.
@@ -215,11 +221,12 @@ final class GatewayServiceProvider extends ServiceProvider
      *
      * The token secret falls back to the application key when no dedicated secret is set, and
      * the checkout's state lives in the configured cache store. Like the factory, the checkout
-     * dispatches events only while `gateway.events.enabled` is on.
+     * dispatches events only while `gateway.events.enabled` is on. Its pay lock is held for as
+     * long as the HTTP transport can take to answer a charge (see {@see hostedFieldsLockSeconds()}).
      */
     private function registerHostedFields(): void
     {
-        $this->app->bind(HostedFieldsTokens::class, static function (Application $app): HostedFieldsTokens {
+        $this->app->bind(HostedFieldsTokens::class, static function (Container $app): HostedFieldsTokens {
             $config = $app->make(ConfigRepository::class);
 
             return new HostedFieldsTokens(
@@ -227,17 +234,37 @@ final class GatewayServiceProvider extends ServiceProvider
             );
         });
 
-        $this->app->bind(HostedFieldsCheckout::class, static function (Application $app): HostedFieldsCheckout {
+        $this->app->bind(HostedFieldsCheckout::class, static function (Container $app): HostedFieldsCheckout {
             $config = $app->make(ConfigRepository::class);
 
             return new HostedFieldsCheckout(
-                $app->make(PaymentGatewayFactory::class),
-                $app->make(HostedFieldsTokens::class),
-                $app->make(CacheFactory::class)->store(Value::nullableString($config->get('gateway.hosted_fields.cache'))),
-                Value::bool($config->get('gateway.events.enabled', true)) ? $app->make(EventDispatcher::class) : null,
-                Value::int($config->get('gateway.hosted_fields.ttl'), 1800),
+                gateways: $app->make(PaymentGatewayFactory::class),
+                tokens: $app->make(HostedFieldsTokens::class),
+                cache: $app->make(CacheFactory::class)->store(Value::nullableString($config->get('gateway.hosted_fields.cache'))),
+                events: Value::bool($config->get('gateway.events.enabled', true)) ? $app->make(EventDispatcher::class) : null,
+                ttlSeconds: Value::int($config->get('gateway.hosted_fields.ttl'), 1800),
+                payLockSeconds: self::hostedFieldsLockSeconds($config),
+                maxEnrollments: Value::int($config->get('gateway.hosted_fields.max_enrollments'), 5),
             );
         });
+    }
+
+    /**
+     * How long a hosted fields charge may hold its pay lock, from the HTTP transport settings.
+     *
+     * The transport makes up to `retries + 1` attempts of up to `timeout` seconds each, and backs
+     * off `retry_base_delay_ms` doubled after each failed attempt (see {@see RetryingHttpClient}).
+     * The lock covers all of that plus a margin for the work around the call (the cache writes
+     * and the event listeners), so it cannot expire while a charge is still waiting on the gateway.
+     */
+    private static function hostedFieldsLockSeconds(ConfigRepository $config): int
+    {
+        $attempts = max(0, Value::int($config->get('gateway.http.retries'), 2)) + 1;
+        $backoffMs = Value::int($config->get('gateway.http.retry_base_delay_ms'), 200) * ((2 ** ($attempts - 1)) - 1);
+
+        return Value::int($config->get('gateway.http.timeout'), 30) * $attempts
+            + (int) ceil($backoffMs / 1000)
+            + self::HOSTED_FIELDS_LOCK_MARGIN_SECONDS;
     }
 
     /**

@@ -23,20 +23,33 @@ use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
 use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\Repository;
+use Illuminate\Support\Carbon;
 
 /**
  * Build a checkout over the given HTTP client, an in-memory cache, and a recording dispatcher.
+ *
+ * @param  Repository|null  $cache  Cache to hold the checkout's state; a fresh in-memory one when null.
+ * @param  int  $maxEnrollments  How many 3-D Secure enrollments one session may start.
  */
-function hostedFieldsCheckout(HttpClient $http, ?RecordingEventDispatcher $events = null): HostedFieldsCheckout
+function hostedFieldsCheckout(HttpClient $http, ?RecordingEventDispatcher $events = null, ?Repository $cache = null, int $maxEnrollments = 5): HostedFieldsCheckout
 {
     $events ??= new RecordingEventDispatcher;
 
     return new HostedFieldsCheckout(
         new PaymentGatewayFactory($http, recordingResolver(testCredentials()), $events),
         new HostedFieldsTokens('test-secret'),
-        new Repository(new ArrayStore),
+        $cache ?? new Repository(new ArrayStore),
         $events,
+        maxEnrollments: $maxEnrollments,
     );
+}
+
+/**
+ * The cache key the checkout keeps a card's 3-D Secure record under, for session-1.
+ */
+function hostedFieldsPayerAuthKey(string $transientToken): string
+{
+    return 'hyprpay:hosted-fields:session-1:payer-auth:'.hash('sha256', $transientToken);
 }
 
 /**
@@ -444,6 +457,125 @@ it('reports a server error from the gateway as pending, not failed', function ()
     $result = hostedFieldsCheckout($http)->pay(hostedFieldsSession(['requirePayerAuth' => false]), fakeJwt(['jti' => 'card-1']));
 
     expect($result->status)->toBe(PaymentStatus::Pending);
+});
+
+it('holds a charge answer that does not prove a refusal as pending, not failed', function (int $status, array $body): void {
+    $http = (new FakeHttpClient)->queueJson($body, $status);
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $first = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $replay = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect($first->status)->toBe(PaymentStatus::Pending)
+        ->and($first->success)->toBeFalse()
+        ->and($replay->status)->toBe(PaymentStatus::Pending)
+        ->and(chargeCount($http))->toBe(1);
+})->with([
+    'a conflict' => [409, ['status' => 'CONFLICT']],
+    'a duplicate request' => [400, ['status' => 'INVALID_REQUEST', 'reason' => 'DUPLICATE_REQUEST', 'message' => 'Declined - duplicate']],
+    'a rate limit' => [429, ['status' => 'TOO_MANY_REQUESTS']],
+]);
+
+it('replays a stored outcome after the session has expired, without charging again', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'txn-6', 'status' => 'AUTHORIZED']);
+    $checkout = hostedFieldsCheckout($http);
+
+    $checkout->pay(hostedFieldsSession(['requirePayerAuth' => false]), fakeJwt(['jti' => 'card-1']));
+
+    $replay = $checkout->pay(hostedFieldsSession(['requirePayerAuth' => false, 'expiresAt' => new DateTimeImmutable('-1 minute')]), fakeJwt(['jti' => 'card-1']));
+
+    expect($replay->status)->toBe(PaymentStatus::Authorized)
+        ->and($replay->transactionId)->toBe('txn-6')
+        ->and(chargeCount($http))->toBe(1);
+});
+
+it('keeps the outcome until the session expires when that is more than a day away', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'txn-7', 'status' => 'AUTHORIZED']);
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession(['requirePayerAuth' => false, 'expiresAt' => new DateTimeImmutable('+2 days')]);
+
+    $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    Carbon::setTestNow(Carbon::now()->addHours(25));
+
+    try {
+        $replay = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    } finally {
+        Carbon::setTestNow();
+    }
+
+    expect($replay->transactionId)->toBe('txn-7')
+        ->and(chargeCount($http))->toBe(1);
+});
+
+it('cuts a session lifetime longer than a day to a day', function (): void {
+    $http = (new FakeHttpClient)->queueBody(microformContext());
+    $checkout = new HostedFieldsCheckout(
+        new PaymentGatewayFactory($http, recordingResolver(testCredentials())),
+        new HostedFieldsTokens('test-secret'),
+        new Repository(new ArrayStore),
+        ttlSeconds: 10 * 86400,
+    );
+
+    $issued = $checkout->start(new HostedFieldsSessionRequest('ORDER-1', Money::minor(25000, 'USD'), 'https://shop.example.com'));
+
+    expect($issued->session->expiresAt->getTimestamp())->toBeLessThanOrEqual(time() + HostedFieldsCheckout::MAX_TTL_SECONDS);
+});
+
+it('deletes the 3-D Secure record of the card that paid once the outcome is stored', function (): void {
+    $http = (new FakeHttpClient)->queueJson(frictionlessEnrollment())->queueJson(['id' => 'txn-8', 'status' => 'AUTHORIZED']);
+    $cache = new Repository(new ArrayStore);
+    $checkout = hostedFieldsCheckout($http, cache: $cache);
+    $session = hostedFieldsSession();
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $checkout->enrollPayerAuth($session, $card);
+    $heldBeforePaying = $cache->has(hostedFieldsPayerAuthKey($card));
+    $result = $checkout->pay($session, $card);
+
+    expect($heldBeforePaying)->toBeTrue()
+        ->and($result->status)->toBe(PaymentStatus::Authorized)
+        ->and($cache->has(hostedFieldsPayerAuthKey($card)))->toBeFalse();
+});
+
+it('pays on the same checkout after a refusal raised while holding the pay lock', function (): void {
+    $http = (new FakeHttpClient)->queueJson(frictionlessEnrollment())->queueJson(['id' => 'txn-9', 'status' => 'AUTHORIZED']);
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession();
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $refused = hostedFieldsError(fn (): PaymentResult => $checkout->pay($session, $card));
+    $checkout->enrollPayerAuth($session, $card);
+
+    expect($refused)->toBe(HostedFieldsError::PayerAuthRequired)
+        ->and($checkout->pay($session, $card)->status)->toBe(PaymentStatus::Authorized);
+});
+
+it('refuses enrollments past the session limit before calling the gateway', function (): void {
+    $http = (new FakeHttpClient)->queueJson(frictionlessEnrollment())->queueJson(frictionlessEnrollment());
+    $checkout = hostedFieldsCheckout($http, maxEnrollments: 2);
+    $session = hostedFieldsSession();
+
+    $checkout->enrollPayerAuth($session, fakeJwt(['jti' => 'card-1']));
+    $checkout->enrollPayerAuth($session, fakeJwt(['jti' => 'card-2']));
+
+    expect(hostedFieldsError(fn (): PayerAuthResult => $checkout->enrollPayerAuth($session, fakeJwt(['jti' => 'card-3']))))->toBe(HostedFieldsError::TooManyAttempts)
+        ->and($http->requestCount())->toBe(2);
+});
+
+it('refuses every step before the charge once the session has a pay outcome', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'txn-10', 'status' => 'DECLINED'], 201);
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $checkout->pay($session, $card);
+
+    expect(hostedFieldsError(fn (): mixed => $checkout->context($session)))->toBe(HostedFieldsError::SessionUsed)
+        ->and(hostedFieldsError(fn (): mixed => $checkout->setupPayerAuth($session, $card)))->toBe(HostedFieldsError::SessionUsed)
+        ->and(hostedFieldsError(fn (): mixed => $checkout->enrollPayerAuth($session, $card)))->toBe(HostedFieldsError::SessionUsed)
+        ->and(hostedFieldsError(fn (): mixed => $checkout->validatePayerAuth($session, $card)))->toBe(HostedFieldsError::SessionUsed)
+        ->and($http->requestCount())->toBe(1);
 });
 
 it('reports a request the gateway refused outright as failed', function (): void {

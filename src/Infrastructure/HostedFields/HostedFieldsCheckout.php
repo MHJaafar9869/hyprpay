@@ -68,9 +68,28 @@ final readonly class HostedFieldsCheckout
 {
     private const KEY_PREFIX = 'hyprpay:hosted-fields:';
 
-    private const PAY_LOCK_SECONDS = 120;
+    /**
+     * The longest a session may live, in seconds; a longer configured lifetime is cut to this.
+     */
+    public const MAX_TTL_SECONDS = 86400;
 
-    private const OUTCOME_TTL_SECONDS = 86400;
+    /**
+     * The shortest time a pay outcome is kept, in seconds; it is also kept until its session expires.
+     */
+    private const OUTCOME_MIN_TTL_SECONDS = 86400;
+
+    /**
+     * HTTP statuses that prove the gateway refused a charge without processing it.
+     *
+     * A 400 proves it too, except when its reason is {@see DUPLICATE_REQUEST}. Every other status
+     * (409, 408, 429, a 5xx) leaves the outcome unclear.
+     */
+    private const REFUSED_STATUSES = [401, 403, 404, 422];
+
+    /**
+     * The 400 reason CyberSource gives for a request it has already seen, whose outcome is the earlier one's.
+     */
+    private const DUPLICATE_REQUEST = 'DUPLICATE_REQUEST';
 
     private const PAYER_AUTH_AUTHENTICATED = 'authenticated';
 
@@ -110,7 +129,9 @@ final readonly class HostedFieldsCheckout
      * @param  HostedFieldsTokens  $tokens  Signs the session into the client token.
      * @param  CacheRepository  $cache  Shared cache holding 3-D Secure results, pay outcomes, locks, and the origins with live sessions.
      * @param  EventDispatcher|null  $events  Dispatcher for {@see HostedFieldsCharged}, or null to dispatch nothing.
-     * @param  int  $ttlSeconds  How long a session and its client token stay valid.
+     * @param  int  $ttlSeconds  How long a session and its client token stay valid, at most {@see MAX_TTL_SECONDS}.
+     * @param  int  $payLockSeconds  How long a charge may hold the session's pay lock: longer than the transport can take to answer, retries included.
+     * @param  int  $maxEnrollments  How many 3-D Secure enrollments one session may start.
      */
     public function __construct(
         private PaymentGatewayFactory $gateways,
@@ -118,6 +139,8 @@ final readonly class HostedFieldsCheckout
         private CacheRepository $cache,
         private ?EventDispatcher $events = null,
         private int $ttlSeconds = 1800,
+        private int $payLockSeconds = 120,
+        private int $maxEnrollments = 5,
     ) {}
 
     /**
@@ -128,6 +151,10 @@ final readonly class HostedFieldsCheckout
      * browser ever holds, and the merchant's gateway credentials never leave the server. The
      * origin is also remembered for the session's lifetime so the routes can answer the
      * browser's CORS preflight, which carries no token, for that origin alone.
+     *
+     * The session lives for the configured lifetime, cut to {@see MAX_TTL_SECONDS}. Start one
+     * only for an order with no pay outcome yet: a new session is a new charge, so an order whose
+     * last session ended pending must be settled first.
      *
      * @throws InvalidArgumentException When the reference is blank, the amount is not positive, or the origin is not a bare http(s) origin.
      * @throws UnsupportedOperationException When the gateway is not CyberSource Unified Checkout.
@@ -150,7 +177,7 @@ final readonly class HostedFieldsCheckout
             money: $request->money,
             gateway: $request->gateway,
             origin: $origin,
-            expiresAt: new DateTimeImmutable('@'.(time() + $this->ttlSeconds)),
+            expiresAt: new DateTimeImmutable('@'.(time() + min($this->ttlSeconds, self::MAX_TTL_SECONDS))),
             capture: $request->capture,
             requirePayerAuth: $request->requirePayerAuth,
             returnUrl: $request->returnUrl,
@@ -185,7 +212,7 @@ final readonly class HostedFieldsCheckout
      * rather than relying on the one {@see start()} returned.
      *
      * @throws UnsupportedOperationException When the session's gateway does not support hosted fields.
-     * @throws HostedFieldsException When the session has expired.
+     * @throws HostedFieldsException When the session has expired or has already been paid.
      */
     public function context(HostedFieldsSession $session): CheckoutSession
     {
@@ -202,7 +229,7 @@ final readonly class HostedFieldsCheckout
      * @param  string  $transientToken  Transient token Microform minted for the payer's card.
      *
      * @throws UnsupportedOperationException When the session's gateway does not support hosted fields.
-     * @throws HostedFieldsException When the session has expired.
+     * @throws HostedFieldsException When the session has expired or has already been paid.
      */
     public function setupPayerAuth(HostedFieldsSession $session, string $transientToken): PayerAuthSetupResult
     {
@@ -221,6 +248,9 @@ final readonly class HostedFieldsCheckout
      * {@see payerAuthState()}). The returned result reports what was stored: one the server
      * stored as failed is not a success, whatever the gateway's own flag said.
      *
+     * Each session may start only a limited number of enrollments, counted before the gateway is
+     * called, so a page cannot be used to run card after card through 3-D Secure.
+     *
      * @param  string  $transientToken  Transient token Microform minted for the payer's card.
      * @param  string|null  $referenceId  Device data collection reference id from {@see setupPayerAuth()}.
      * @param  BrowserDeviceData|null  $device  Browser device data for the issuer's risk assessment.
@@ -228,7 +258,7 @@ final readonly class HostedFieldsCheckout
      * @param  string|null  $deviceFingerprintId  Device fingerprint session id for fraud screening.
      *
      * @throws UnsupportedOperationException When the session's gateway does not support hosted fields.
-     * @throws HostedFieldsException When the session has expired.
+     * @throws HostedFieldsException When the session has expired, has already been paid, or has used up its enrollments.
      */
     public function enrollPayerAuth(
         HostedFieldsSession $session,
@@ -238,7 +268,11 @@ final readonly class HostedFieldsCheckout
         ?BillingAddress $billTo = null,
         ?string $deviceFingerprintId = null,
     ): PayerAuthResult {
-        $result = $this->gateway($session)->enrollPayerAuth(new PayerAuthEnrollRequest(
+        $gateway = $this->gateway($session);
+
+        $this->countEnrollment($session);
+
+        $result = $gateway->enrollPayerAuth(new PayerAuthEnrollRequest(
             transientToken: $transientToken,
             money: $session->money,
             orderReference: $session->reference,
@@ -267,7 +301,7 @@ final readonly class HostedFieldsCheckout
      *
      * @param  string  $transientToken  Transient token the challenge was started for.
      *
-     * @throws HostedFieldsException When the session has expired, the card's authentication failed, or the card has no challenge in progress in this session.
+     * @throws HostedFieldsException When the session has expired or has already been paid, the card's authentication failed, or the card has no challenge in progress in this session.
      * @throws UnsupportedOperationException When the session's gateway does not support hosted fields.
      */
     public function validatePayerAuth(HostedFieldsSession $session, string $transientToken): PayerAuthResult
@@ -296,7 +330,9 @@ final readonly class HostedFieldsCheckout
      * {@see HostedFieldsError::InProgress}. Once a charge has an outcome, every later call
      * replays it without touching the gateway, so a retried request or a double-submitted form
      * cannot charge twice. A declined charge is an outcome too: retrying with another card needs
-     * a new session.
+     * a new session. A stored outcome is replayed even after the session has expired, so a retry
+     * that arrives late still gets the first answer; an expired session with no outcome is
+     * refused. The outcome is kept until the session expires and for at least a day.
      *
      * The 3-D Secure proof is only the result stored for this transient token (see
      * {@see enrollPayerAuth()} and {@see validatePayerAuth()}). With
@@ -305,11 +341,13 @@ final readonly class HostedFieldsCheckout
      * but one whose authentication failed or is still mid-challenge is still refused.
      *
      * The charge is sent with the session id as the idempotency key and merchant transaction id.
-     * When the gateway refuses the request outright (an HTTP 4xx other than 408) the outcome is
-     * failed. When the answer is lost (a timeout, a 5xx, or any other error once the request may
-     * have left) the outcome is {@see PaymentStatus::Pending}: settle it before taking another
-     * payment, by looking it up with the order reference or by a timeout void or reversal keyed on
-     * the session id. The first outcome is announced with
+     * When the gateway refuses the request outright (HTTP 401, 403, 404, 422, or a 400 other than
+     * a duplicate request) the outcome is failed. Any other error, including a 409 or a duplicate
+     * request, a timeout, a 429, or a 5xx, leaves the answer unknown and the outcome is
+     * {@see PaymentStatus::Pending}: settle it before taking another payment, by looking it up
+     * with the order reference or by a timeout void or reversal keyed on the session id. Once the
+     * outcome is stored, the 3-D Secure record of the card that paid is deleted, so its
+     * cryptogram is not kept past its one use. The first outcome is announced with
      * {@see HostedFieldsCharged}; the driver's own {@see PaymentCharged} still fires for an
      * answered charge.
      *
@@ -317,7 +355,7 @@ final readonly class HostedFieldsCheckout
      * @param  BillingAddress|null  $billTo  Payer-entered billing address; the same one sent to {@see enrollPayerAuth()}.
      * @param  string|null  $deviceFingerprintId  Device fingerprint session id for fraud screening.
      *
-     * @throws HostedFieldsException When the session has expired, another charge is in flight, or the 3-D Secure proof is missing or failed.
+     * @throws HostedFieldsException When the session has expired without an outcome, another charge is in flight, or the 3-D Secure proof is missing or failed.
      * @throws UnsupportedOperationException When the session's gateway does not support hosted fields.
      * @throws LogicException When the cache store cannot take locks.
      */
@@ -327,7 +365,7 @@ final readonly class HostedFieldsCheckout
         ?BillingAddress $billTo = null,
         ?string $deviceFingerprintId = null,
     ): PaymentResult {
-        $gateway = $this->gateway($session);
+        $this->guardGateway($session);
         $lock = $this->payLock($session);
 
         if (! $lock->get()) {
@@ -336,7 +374,7 @@ final readonly class HostedFieldsCheckout
 
         try {
             return $this->storedOutcome($session)
-                ?? $this->charge($gateway, $session, $transientToken, $billTo, $deviceFingerprintId);
+                ?? $this->charge($session, $transientToken, $billTo, $deviceFingerprintId);
         } finally {
             $lock->release();
         }
@@ -344,15 +382,19 @@ final readonly class HostedFieldsCheckout
 
     /**
      * Send the one charge a session is allowed, then store and announce its outcome.
+     *
+     * @throws HostedFieldsException When the session has expired, or the 3-D Secure proof is missing or failed.
      */
     private function charge(
-        PaymentGatewayInterface $gateway,
         HostedFieldsSession $session,
         string $transientToken,
         ?BillingAddress $billTo,
         ?string $deviceFingerprintId,
     ): PaymentResult {
+        $this->guardLive($session);
+
         $proof = $this->payerAuthProof($session, $transientToken);
+        $gateway = $this->gateways->make($session->gateway);
 
         $result = $this->attemptCharge($gateway, new ChargeRequest(
             transientToken: $transientToken,
@@ -373,7 +415,9 @@ final readonly class HostedFieldsCheckout
             'transactionId' => $result->transactionId,
             'code' => $result->code,
             'message' => $result->message,
-        ], self::OUTCOME_TTL_SECONDS);
+        ], $this->outcomeTtl($session));
+
+        $this->cache->forget($this->payerAuthKey($session, $transientToken));
 
         $this->events?->dispatch(new HostedFieldsCharged(
             gateway: $session->gateway,
@@ -392,7 +436,8 @@ final readonly class HostedFieldsCheckout
      * Every exception is caught on purpose: once the request may have reached the gateway, any
      * failure (including one raised by a listener after the gateway answered) leaves the outcome
      * unknown, and an unknown outcome must be reported as pending rather than surfacing as an
-     * error the payer would retry. Only a 4xx refusal other than 408 proves nothing was charged.
+     * error the payer would retry. Only a refusal from the allowlist in {@see refused()} proves
+     * nothing was charged.
      */
     private function attemptCharge(PaymentGatewayInterface $gateway, ChargeRequest $request): PaymentResult
     {
@@ -408,12 +453,7 @@ final readonly class HostedFieldsCheckout
      */
     private function unansweredCharge(Throwable $throwable): PaymentResult
     {
-        $refused = $throwable instanceof GatewayRequestException
-            && $throwable->status >= 400
-            && $throwable->status < 500
-            && $throwable->status !== 408;
-
-        if ($refused) {
+        if ($throwable instanceof GatewayRequestException && $this->refused($throwable)) {
             return new PaymentResult(
                 success: false,
                 status: PaymentStatus::Failed,
@@ -428,6 +468,49 @@ final readonly class HostedFieldsCheckout
             code: 'outcome_unknown',
             message: $throwable->getMessage(),
         );
+    }
+
+    /**
+     * Whether the gateway's error answer proves it refused the charge without processing it.
+     *
+     * An allowlist, so an unclear answer is never read as a refusal: HTTP 401, 403, 404, and 422,
+     * and a 400 unless its reason is a duplicate request. A duplicate request (or a 409) means the
+     * gateway already holds a request with this idempotency key, whose outcome is not known here.
+     */
+    private function refused(GatewayRequestException $exception): bool
+    {
+        return in_array($exception->status, self::REFUSED_STATUSES, true)
+            || ($exception->status === 400 && ($exception->response['reason'] ?? null) !== self::DUPLICATE_REQUEST);
+    }
+
+    /**
+     * How long to keep a session's pay outcome: until the session expires, and at least a day.
+     *
+     * A replay must find the outcome for as long as the session's token can still reach
+     * {@see pay()}, or a retry would be charged as a new payment.
+     */
+    private function outcomeTtl(HostedFieldsSession $session): int
+    {
+        return max($session->expiresAt->getTimestamp() - time(), self::OUTCOME_MIN_TTL_SECONDS);
+    }
+
+    /**
+     * Count one more 3-D Secure enrollment for the session, refusing it past the limit.
+     *
+     * The counter is created with the session's expiry and then incremented atomically, so two
+     * enrollments sent at once cannot both slip under the limit.
+     *
+     * @throws HostedFieldsException When the session has used up its enrollments.
+     */
+    private function countEnrollment(HostedFieldsSession $session): void
+    {
+        $key = $this->key($session, 'enrollments');
+
+        $this->cache->add($key, 0, $session->expiresAt);
+
+        if (Value::int($this->cache->increment($key)) > $this->maxEnrollments) {
+            throw HostedFieldsException::because(HostedFieldsError::TooManyAttempts);
+        }
     }
 
     /**
@@ -637,18 +720,18 @@ final readonly class HostedFieldsCheckout
             throw new LogicException('Hosted fields need a cache store that supports atomic locks.');
         }
 
-        return $store->lock($this->key($session, 'pay'), self::PAY_LOCK_SECONDS);
+        return $store->lock($this->key($session, 'pay'), $this->payLockSeconds);
     }
 
     /**
-     * The decorated driver for the session's gateway, after checking the session can be used.
+     * The decorated driver for the session's gateway, after checking a step may still run.
      *
      * @throws UnsupportedOperationException When the gateway does not support hosted fields.
-     * @throws HostedFieldsException When the session has expired.
+     * @throws HostedFieldsException When the session has expired or has already been paid.
      */
     private function gateway(HostedFieldsSession $session): PaymentGatewayInterface
     {
-        $this->guard($session);
+        $this->guardStep($session);
 
         return $this->gateways->make($session->gateway);
     }
@@ -657,27 +740,53 @@ final readonly class HostedFieldsCheckout
      * The bare CyberSource driver, for the Microform call the decorators do not proxy.
      *
      * @throws UnsupportedOperationException When the gateway does not support hosted fields.
-     * @throws HostedFieldsException When the session has expired.
+     * @throws HostedFieldsException When the session has expired or has already been paid.
      */
     private function microform(HostedFieldsSession $session): CybersourceUnifiedCheckoutGateway
     {
-        $this->guard($session);
+        $this->guardStep($session);
 
         return $this->gateways->cybersource();
     }
 
     /**
-     * Refuse a session whose gateway cannot run hosted fields, or which has expired.
+     * Refuse a step before the charge for a session that cannot run it.
+     *
+     * Once a pay outcome is stored the session is spent: nothing it could still do (a new capture
+     * context, another card through 3-D Secure) can lead to a charge, so it is refused.
      *
      * @throws UnsupportedOperationException When the gateway does not support hosted fields.
-     * @throws HostedFieldsException When the session has expired.
+     * @throws HostedFieldsException When the session has expired or has already been paid.
      */
-    private function guard(HostedFieldsSession $session): void
+    private function guardStep(HostedFieldsSession $session): void
+    {
+        $this->guardGateway($session);
+        $this->guardLive($session);
+
+        if ($this->cache->has($this->key($session, 'outcome'))) {
+            throw HostedFieldsException::because(HostedFieldsError::SessionUsed);
+        }
+    }
+
+    /**
+     * Refuse a session whose gateway cannot run hosted fields.
+     *
+     * @throws UnsupportedOperationException When the gateway does not support hosted fields.
+     */
+    private function guardGateway(HostedFieldsSession $session): void
     {
         if ($session->gateway !== GatewayName::CybersourceUnifiedCheckout) {
             throw UnsupportedOperationException::forOperation($session->gateway, 'hosted fields');
         }
+    }
 
+    /**
+     * Refuse a session that has expired.
+     *
+     * @throws HostedFieldsException When the session has expired.
+     */
+    private function guardLive(HostedFieldsSession $session): void
+    {
         if ($session->isExpired()) {
             throw HostedFieldsException::because(HostedFieldsError::SessionExpired);
         }

@@ -9,14 +9,17 @@ namespace Hyprpay\Payments\Domain\Enum;
  *
  * The backing value is the `code` the hosted fields routes answer with, so a merchant's page can
  * branch on it without parsing messages. The codes split into two groups: the session ones
- * (`session_invalid`, `session_expired`, `origin_not_allowed`) mean the page needs a new
- * session from the merchant's server, and the rest are about the current attempt.
+ * (`session_invalid`, `session_expired`, `origin_not_allowed`, `session_used`,
+ * `too_many_attempts`) mean the page needs a new session from the merchant's server, and the
+ * rest are about the current attempt.
  */
 enum HostedFieldsError: string
 {
     case SessionInvalid = 'session_invalid';
     case SessionExpired = 'session_expired';
     case OriginNotAllowed = 'origin_not_allowed';
+    case SessionUsed = 'session_used';
+    case TooManyAttempts = 'too_many_attempts';
     case InvalidRequest = 'invalid_request';
     case PayerAuthRequired = 'payer_auth_required';
     case PayerAuthFailed = 'payer_auth_failed';
@@ -32,8 +35,9 @@ enum HostedFieldsError: string
         return match ($this) {
             self::SessionInvalid, self::SessionExpired => 401,
             self::OriginNotAllowed => 403,
-            self::PayerAuthRequired, self::InProgress => 409,
+            self::SessionUsed, self::PayerAuthRequired, self::InProgress => 409,
             self::InvalidRequest, self::PayerAuthFailed, self::GatewayUnsupported => 422,
+            self::TooManyAttempts => 429,
             self::GatewayError => 502,
         };
     }
@@ -47,6 +51,8 @@ enum HostedFieldsError: string
             self::SessionInvalid => 'This payment session is not valid.',
             self::SessionExpired => 'This payment session has expired.',
             self::OriginNotAllowed => 'This page may not use this payment session.',
+            self::SessionUsed => 'This payment session has already been used to pay.',
+            self::TooManyAttempts => 'Too many card authentication attempts in this payment session.',
             self::InvalidRequest => 'The request is not valid.',
             self::PayerAuthRequired => 'Complete card authentication before paying.',
             self::PayerAuthFailed => 'Card authentication did not succeed for this card.',

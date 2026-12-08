@@ -173,9 +173,12 @@ return [
     |
     | `secret` signs the client tokens (HS256); when it is empty the application
     | key is used. `ttl` is how long a session and its token stay valid, in
-    | seconds. `cache` names the cache store holding 3-D Secure results, pay
-    | outcomes and locks; it must be shared by every web server and support atomic
-    | locks (null uses the default store).
+    | seconds: keep it short (the token is a bearer credential); values above
+    | 86400 (one day) are cut to 86400. `max_enrollments` caps the 3-D Secure
+    | enrollments one session may start. `cache` names the cache store holding
+    | 3-D Secure results, pay outcomes and locks; it must be shared by every web
+    | server and support atomic locks (null uses the default store). The pay lock
+    | is held for as long as the `http` settings above allow a charge to take.
     |
     | The routes are off by default. When enabled they are served under `prefix`
     | behind `middleware` and the package's own token, origin and CORS check. Keep
@@ -186,6 +189,7 @@ return [
     'hosted_fields' => [
         'secret' => env('GATEWAY_HOSTED_FIELDS_SECRET'),
         'ttl' => (int) env('GATEWAY_HOSTED_FIELDS_TTL', 1800),
+        'max_enrollments' => (int) env('GATEWAY_HOSTED_FIELDS_MAX_ENROLLMENTS', 5),
         'cache' => env('GATEWAY_HOSTED_FIELDS_CACHE_STORE'),
         'routes' => [
             'enabled' => (bool) env('GATEWAY_HOSTED_FIELDS_ROUTES', false),
