@@ -122,9 +122,10 @@ The ledger changes only when money is taken or released:
   150. A capture of an authorization the store never saw (one authorized on a hosted page, say)
   opens that row.
 - A void or reversal that succeeded sets the row of the transaction it releases to `Voided` or
-  `Reversed`, and keeps its amount, but only when it released all of it: a hold released for at
-  least its amount (or with no amount given), or a sale captured in one step and then voided. A
-  release of part of a hold, or of what was left after a partial capture, leaves the row as it was.
+  `Reversed`, and keeps its amount, when the row is still authorized, or when it voids a sale
+  captured in one step. A release of what was left after a partial capture leaves the row
+  `Captured`, since that money was taken. The released amount is not compared, so a driver that
+  releases only part of a hold (PayTabs) reads `Reversed` while the rest is still held.
 - A refund, a webhook, and any event that is pending or whose outcome is unknown leave the ledger
   alone. Refunds stay in `payment_attempts`.
 

@@ -43,10 +43,13 @@ use Throwable;
  *   of 100 incremented and captured for 150 reads Captured 150. A capture of an authorization the
  *   ledger has no row for (one authorized on a hosted page, say) opens that row.
  * - A void or reversal that succeeded sets the row of the transaction it releases to Voided or
- *   Reversed and leaves its amount, but only when it released all of it: a row still Authorized,
- *   released for at least its amount (or with no amount given), or a sale captured in one step and
- *   then voided. A release of part of a hold, or of what was left after a partial capture, leaves
- *   the row as it was, since money is still held or was taken. It opens no row.
+ *   Reversed and leaves its amount when the row is still Authorized, or when it voids a sale
+ *   captured in one step that no successful capture references. A release of what was left after a
+ *   partial capture leaves the row Captured, since that money was taken. The amount a release
+ *   names is not compared: several drivers release the whole hold whatever amount is passed, and
+ *   an increment is not recorded, so the row cannot tell a partial release from a full one. A
+ *   driver that releases part of a hold (PayTabs) therefore reads Reversed while the rest is still
+ *   held. It opens no row.
  * - A refund never changes the ledger; it is in `payment_attempts`. Nor does a webhook, which only
  *   reports a payment the charge or capture records, nor a record that is pending or whose outcome
  *   the gateway did not give.
@@ -182,7 +185,7 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
         $invoices = $db->table($this->table('invoices'));
         $paid = $this->takesMoney($record);
 
-        if ($existing !== null) {
+        if (filled($existing)) {
             $invoicePaid = ($existing['paid_status'] ?? null) === 'paid' || $paid;
             $status = $record->status?->value;
 
@@ -385,28 +388,32 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
     }
 
     /**
-     * Whether a void or reversal released everything its ledger row stands for.
+     * Whether a void or reversal released what its ledger row stands for.
      *
-     * A row still Authorized is released whole when the record gives no amount or one at least as
-     * large as the row's; a smaller one freed only part of the hold, so the rest is still held. A
-     * Captured row is released whole only by a void of a sale captured in one step, which no
-     * separate capture references; when captures reference it, the void or reversal released what
-     * was left of the hold after a partial capture, and the captured money was still taken. A
-     * reversal never releases a Captured row.
+     * A row still Authorized is released by any successful void or reversal of it. The amount the
+     * release names is not compared with the row's: several drivers release the whole hold whatever
+     * amount is passed, and an increment never reaches the store, so the row's amount says nothing
+     * reliable about how much was still held. A Captured row is released only by a void of a sale
+     * captured in one step, which no successful capture references; when one does, the void or
+     * reversal released what was left of the hold after a partial capture, and the captured money
+     * was still taken. A reversal never releases a Captured row.
      *
      * @param  array<mixed>  $payment  The ledger row.
      */
     private function releasesWholeRow(ConnectionInterface $db, PaymentActivityRecord $record, array $payment): bool
     {
         return match ($payment['status'] ?? null) {
-            PaymentStatus::Authorized->value => blank($record->amountMinor) || $record->amountMinor >= Value::int($payment['amount_minor'] ?? 0),
+            PaymentStatus::Authorized->value => true,
             PaymentStatus::Captured->value => $record->operation === 'PaymentVoided' && ! $this->hasRecordedCapture($db, $record, Value::string($payment['transaction_reference'] ?? '')),
             default => false,
         };
     }
 
     /**
-     * Whether the store holds a capture of the given authorization or sale.
+     * Whether the store holds a successful capture of the given authorization or sale.
+     *
+     * A refused or pending capture attempt took no money, so it does not make a later void of the
+     * sale a release of what was left after a capture.
      */
     private function hasRecordedCapture(ConnectionInterface $db, PaymentActivityRecord $record, string $transactionReference): bool
     {
@@ -414,6 +421,7 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
             ->where('gateway', $record->gateway->value)
             ->where('operation', 'PaymentCaptured')
             ->where('reference', $transactionReference)
+            ->where('success', true)
             ->exists();
     }
 
