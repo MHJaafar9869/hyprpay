@@ -433,7 +433,7 @@ The poll/report operations take no DTO — `getAccountUpdaterBatchStatus(string 
 | `$orderReference` | `?string` | `null` | Merchant order/reference number |
 | `$billTo` | `?BillingAddress` | `null` | Billing address, when the processor requires one |
 | `$merchantTransactionId` | `?string` | `null` | So a credit whose reply is lost can still be reversed |
-| `$idempotencyKey` | `?string` | `null` | So a retried credit does not pay out twice |
+| `$idempotencyKey` | `?string` | `null` | So a retried credit does not pay out twice. Defaults to `credit:` followed by the order reference; two credits on one order need a key each |
 
 ### TimeoutVoidRequest
 `Hyprpay\Payments\Domain\Command\TimeoutVoidRequest` — cancels a payment, capture, refund, or credit **whose reply never arrived** (`POST /pts/v2/voids`, or `/pts/v2/reversals` for an authorization). Takes no resource id, because the response that would have carried one never came; it matches on the merchant transaction id from the original request instead.

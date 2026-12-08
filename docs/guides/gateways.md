@@ -825,8 +825,8 @@ transaction id, reconciliation id and reason CyberSource did send. A call gets n
   automatic retry's first attempt (even one answered `503`), or your own earlier call whose answer
   was lost and that you sent again under the same key. On a first call it can also mean that you
   reused a key: the same `idempotencyKey` (or the same `orderReference` a key defaults to) on two
-  different calls, such as a charge and a later credit for one order. Give each call its own key.
-  Any other `4xx` is still a refusal;
+  different calls, such as a charge and a subscription created for one order. Give each call its
+  own key. Any other `4xx` is still a refusal;
 - an automatic retry (below) failed after an earlier attempt may have reached CyberSource. A charge
   whose first attempt timed out and whose retries were refused, a charge answered `500` and then
   timed out or answered `503`, or a capture answered `504` and then `503`, is still reported as
@@ -859,18 +859,25 @@ carries an idempotency key, which CyberSource deduplicates it by. The key is the
 
 | Call | Key sent |
 |---|---|
-| `charge`, `chargeStoredCredential`, `chargeWallet`, `creditPayment`, `createSubscription` | `idempotencyKey`, else `orderReference` |
+| `charge`, `chargeStoredCredential`, `chargeWallet`, `createSubscription` | `idempotencyKey`, else `orderReference` |
+| `creditPayment` | `idempotencyKey`, else `credit:` followed by `orderReference` |
 | `pushFunds`, `pullFunds` | `idempotencyKey`, else `merchantTransactionId`, else `orderReference` |
 | `refundPullFunds`, `reversePullFunds` | `idempotencyKey`, else `refund-pull-funds:` or `reverse-pull-funds:` followed by `orderReference` |
 | `timeoutVoid`, `timeoutReversal` | `idempotencyKey`, else `timeout-void:` or `timeout-reversal:` followed by `merchantTransactionId` |
 | `capture`, `refund`, `refundCapture`, `void`, `reverseAuthorization`, `voidCapture`, `voidCredit`, `voidRefund`, `incrementAuthorization` | `idempotencyKey` only |
 | `activateSubscription` | none: it can bill the cycles missed while the subscription was suspended |
 
+`createSubscription` and `updateSubscription` fall back to the same `orderReference` key as a charge
+on that order, so when both happen on one order, pass an explicit `idempotencyKey` to the
+subscription call.
+
 A call that follows another on the same reference gets a default key of its own: a timeout void
 for `mtid-charge-1` is sent as `timeout-void:mtid-charge-1`, never as the `mtid-charge-1` the charge
-or transfer it undoes may have used. CyberSource answers a request under a key it has already seen
-as a duplicate, and the driver reads that as an unknown outcome, so a reused key would leave the
-second call pending whatever became of it. `incrementAuthorization` has no default key: two
+or transfer it undoes may have used, and a credit for order `ORDER-1` is sent as `credit:ORDER-1`,
+never as the `ORDER-1` a charge on that order defaults to. CyberSource answers a request under a key
+it has already seen as a duplicate, and the driver reads that as an unknown outcome, so a reused key
+would leave the second call pending whatever became of it. Two credits on one order share the
+default key, so give each its own `idempotencyKey`. `incrementAuthorization` has no default key: two
 increments of the same amount on one authorization are both real, and nothing in the request tells
 them apart. Pass an `idempotencyKey` unique to each increment (for example `increment:stay-42:3`)
 to have it retried.

@@ -29,7 +29,7 @@ final readonly class CreditRequest
      * @param  string|null  $orderReference  Merchant order/reference number for reconciliation
      * @param  BillingAddress|null  $billTo  Billing address for the credit, when the processor requires one
      * @param  string|null  $merchantTransactionId  Unique id you assign to this credit, so it can be reversed with a timeout void if the reply is lost
-     * @param  string|null  $idempotencyKey  Optional idempotency key so a retried credit does not pay out twice
+     * @param  string|null  $idempotencyKey  Optional idempotency key so a retried credit does not pay out twice. Defaults to `credit:` followed by the order reference, never the key of a charge on the same order; two credits on one order need a key each
      */
     public function __construct(
         public Money $money,

@@ -492,6 +492,12 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * A credit whose outcome CyberSource did not give, an answer with no status included, comes
      * back pending with `outcomeUnknown` set rather than failed or refunded (see {@see settle()}).
      * A status CyberSource did send but this driver does not recognize is read as Refunded.
+     *
+     * The idempotency key is the request's own, else `credit:` followed by the order reference
+     * ({@see followUpKey()}). A charge on the same order defaults to the bare order reference, and
+     * CyberSource would answer a credit under that key as a duplicate, which reads as an unknown
+     * outcome. Two credits on one order share the default key, so give each its own
+     * `idempotencyKey`. With neither a key nor an order reference the credit is sent once.
      */
     public function creditPayment(CreditRequest $request): PaymentResult
     {
@@ -500,7 +506,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
                 CybersourceEndpoint::Credits->path(),
                 CreditPayload::build($request),
                 'credit payment',
-                $request->idempotencyKey ?? $request->orderReference,
+                $request->idempotencyKey ?? $this->followUpKey('credit', $request->orderReference),
             ),
             'credit payment',
             PaymentStatus::Refunded,
@@ -1423,8 +1429,9 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * The default idempotency key of a call that follows another call on the same reference.
      *
      * A timeout void or reversal names the merchant transaction id its original call was sent
-     * with, and a pull's refund or reversal names the order reference the pull may have been sent
-     * under. Either reference may be the key the earlier call already used. CyberSource answers a
+     * with, a pull's refund or reversal names the order reference the pull may have been sent
+     * under, and a credit names the order reference a charge on the same order defaults to. Any of
+     * these references may be the key the earlier call already used. CyberSource answers a
      * second request under a key it has seen as a duplicate, which reads as an unknown outcome
      * ({@see UnknownOutcome}), so reusing that key would leave the follow-up call pending whatever
      * became of it. The operation name in front keeps each call's default key its own while

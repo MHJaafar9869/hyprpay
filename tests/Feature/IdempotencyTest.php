@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Hyprpay\Payments\Domain\Command\ChargeRequest;
 use Hyprpay\Payments\Domain\Command\CheckoutSessionRequest;
+use Hyprpay\Payments\Domain\Command\CreditRequest;
 use Hyprpay\Payments\Domain\Command\IncrementAuthorizationRequest;
 use Hyprpay\Payments\Domain\Command\PullFundsRequest;
 use Hyprpay\Payments\Domain\Command\PushFundsRequest;
@@ -83,6 +84,19 @@ it('never sends a pull refund or reversal under the key of the pull it undoes', 
     $gateway->refundPullFunds('aft_1', 'TRANSFER-1', 'own-key');
 
     expect(idempotencyKeysSent($http))->toBe(['TRANSFER-1', 'refund-pull-funds:TRANSFER-1', 'reverse-pull-funds:TRANSFER-1', 'own-key']);
+});
+
+it('never sends a credit under the key of the charge on the same order', function (): void {
+    $http = new FakeHttpClient;
+    $gateway = cybersourceWith($http);
+
+    $gateway->charge(new ChargeRequest(transientToken: 'tok', money: Money::minor(10000, 'USD'), orderReference: 'ORD-1'));
+    $gateway->creditPayment(new CreditRequest(money: Money::minor(500, 'USD'), paymentInstrumentId: 'pi_1', orderReference: 'ORD-1'));
+    $gateway->creditPayment(new CreditRequest(money: Money::minor(500, 'USD'), paymentInstrumentId: 'pi_1', orderReference: 'ORD-1', idempotencyKey: 'own-key'));
+    $gateway->creditPayment(new CreditRequest(money: Money::minor(500, 'USD'), paymentInstrumentId: 'pi_1'));
+
+    expect(idempotencyKeysSent($http))->toBe(['ORD-1', 'credit:ORD-1', 'own-key', null])
+        ->and($http->recorded()[3]->replayable)->toBeFalse();
 });
 
 it('sends an increment under its own key only, never the key of the authorization or another increment', function (): void {
