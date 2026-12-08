@@ -6,6 +6,7 @@ use Hyprpay\Payments\Application\PaymentGatewayFactory;
 use Hyprpay\Payments\Domain\Command\ChargeRequest;
 use Hyprpay\Payments\Domain\Contract\PaymentGatewayInterface;
 use Hyprpay\Payments\Domain\Enum\GatewayName;
+use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Exception\GatewayNotSupportedException;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Events\RecordingEventDispatcher;
@@ -14,6 +15,7 @@ use Hyprpay\Payments\Infrastructure\Gateway\EventDispatchingGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\LoggingGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\Mpgs\MpgsGateway;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
+use Hyprpay\Payments\Tests\Support\FailingLogger;
 use Psr\Log\NullLogger;
 
 it('builds the CyberSource driver from explicit credentials without touching the resolver', function (): void {
@@ -94,4 +96,18 @@ it('builds the bare CyberSource driver for its own operations even when decorato
 
     expect($factory->cybersource())->toBeInstanceOf(CybersourceUnifiedCheckoutGateway::class)
         ->and($resolver->called)->toBeTrue();
+});
+
+it('returns an authorized charge when the operations logger throws', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+    $driver = (new PaymentGatewayFactory($http, recordingResolver(testCredentials()), null, new FailingLogger))
+        ->make(GatewayName::CybersourceUnifiedCheckout, testCredentials());
+
+    $result = $driver->charge(new ChargeRequest(transientToken: 'tt', money: Money::minor(1000, 'USD'), orderReference: 'ORDER-1'));
+
+    expect($driver)->toBeInstanceOf(LoggingGateway::class)
+        ->and($result->status)->toBe(PaymentStatus::Authorized)
+        ->and($result->success)->toBeTrue()
+        ->and($result->transactionId)->toBe('txn-1')
+        ->and($http->requestCount())->toBe(1);
 });

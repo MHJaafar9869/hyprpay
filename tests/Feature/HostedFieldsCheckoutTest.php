@@ -24,6 +24,7 @@ use Hyprpay\Payments\Infrastructure\Events\RecordingPaymentEventListener;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
+use Hyprpay\Payments\Tests\Support\FailingLogger;
 use Hyprpay\Payments\Tests\Support\InMemoryPaymentActivity;
 use Hyprpay\Payments\Tests\Support\MemoryLogger;
 use Illuminate\Cache\ArrayStore;
@@ -616,6 +617,29 @@ it('stores and returns the charge outcome even when the logger itself fails', fu
 
     expect($first->status)->toBe(PaymentStatus::Pending)
         ->and($replay->status)->toBe(PaymentStatus::Pending)
+        ->and(chargeCount($http))->toBe(1);
+});
+
+it('stores an authorized charge as authorized when the operations logger around the driver fails', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'txn-14', 'status' => 'AUTHORIZED']);
+    $events = new RecordingEventDispatcher;
+    $checkout = new HostedFieldsCheckout(
+        new PaymentGatewayFactory($http, recordingResolver(testCredentials()), $events, new FailingLogger),
+        new HostedFieldsTokens('test-secret'),
+        new Repository(new ArrayStore),
+        $events,
+    );
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $first = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $replay = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect($first->status)->toBe(PaymentStatus::Authorized)
+        ->and($first->success)->toBeTrue()
+        ->and($first->transactionId)->toBe('txn-14')
+        ->and($first->outcomeUnknown)->toBeFalse()
+        ->and($replay->transactionId)->toBe('txn-14')
+        ->and(hostedFieldsChargedEvents($events)[0]->answered)->toBeTrue()
         ->and(chargeCount($http))->toBe(1);
 });
 

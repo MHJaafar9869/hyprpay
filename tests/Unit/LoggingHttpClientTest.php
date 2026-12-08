@@ -2,10 +2,12 @@
 
 declare(strict_types=1);
 
+use Hyprpay\Payments\Domain\Contract\HttpClient;
 use Hyprpay\Payments\Domain\Http\HttpRequest;
 use Hyprpay\Payments\Domain\Http\HttpResponse;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\LoggingHttpClient;
+use Hyprpay\Payments\Tests\Support\FailingLogger;
 use Psr\Log\AbstractLogger;
 
 /**
@@ -128,4 +130,34 @@ it('strips the query string from the logged url so a signature never leaks', fun
             ->and($encoded)->not->toContain('signature')
             ->and($record['context']['url'])->toBe('https://gateway.test/status');
     }
+});
+
+it('sends the request and returns the response when the logger throws', function (int $status): void {
+    $inner = (new FakeHttpClient)->queue(new HttpResponse($status, '{"id":"txn-1"}'));
+    $client = new LoggingHttpClient($inner, new FailingLogger);
+
+    $response = $client->send(new HttpRequest('POST', 'https://gateway.test/charge'));
+
+    expect($response->status)->toBe($status)
+        ->and($response->body)->toBe('{"id":"txn-1"}')
+        ->and($inner->requestCount())->toBe(1);
+})->with([
+    'a success' => 201,
+    'a failure' => 502,
+]);
+
+it('passes on the inner client exception, not the logger one, when the logger throws', function (): void {
+    $inner = new class implements HttpClient
+    {
+        /**
+         * Fail as a dropped connection would.
+         */
+        public function send(HttpRequest $request): HttpResponse
+        {
+            throw new RuntimeException('Connection reset');
+        }
+    };
+
+    expect(fn (): HttpResponse => (new LoggingHttpClient($inner, new FailingLogger))->send(new HttpRequest('POST', 'https://gateway.test/charge')))
+        ->toThrow(RuntimeException::class, 'Connection reset');
 });

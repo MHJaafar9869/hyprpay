@@ -8,6 +8,7 @@ use Hyprpay\Payments\Domain\Contract\HttpClient;
 use Hyprpay\Payments\Domain\Http\HttpRequest;
 use Hyprpay\Payments\Domain\Http\HttpResponse;
 use Psr\Log\LoggerInterface;
+use Throwable;
 
 /**
  * HttpClient decorator that logs request/response metadata via a PSR-3 logger.
@@ -18,6 +19,9 @@ use Psr\Log\LoggerInterface;
  * logged (they carry signatures, secrets, and possibly cardholder data), and the URL's
  * query string is stripped (it can contain a signature). This keeps observability
  * without leaking sensitive data.
+ *
+ * A logger that throws is ignored: the request is still sent, and the caller still gets the
+ * inner client's response or its exception.
  */
 final readonly class LoggingHttpClient implements HttpClient
 {
@@ -37,21 +41,39 @@ final readonly class LoggingHttpClient implements HttpClient
     {
         $target = $this->target($request);
 
-        $this->logger->debug('gateway.http.request', ['method' => $request->method, 'url' => $target]);
+        $this->log('debug', 'gateway.http.request', ['method' => $request->method, 'url' => $target]);
 
         $response = $this->inner->send($request);
 
         $context = ['method' => $request->method, 'url' => $target, 'status' => $response->status];
 
         if ($response->failed()) {
-            $this->logger->warning('gateway.http.response.failed', $context);
+            $this->log('warning', 'gateway.http.response.failed', $context);
 
             return $response;
         }
 
-        $this->logger->debug('gateway.http.response', $context);
+        $this->log('debug', 'gateway.http.response', $context);
 
         return $response;
+    }
+
+    /**
+     * Write one metadata line, ignoring a logger that throws.
+     *
+     * When the response is logged the request has already reached the gateway, which may have
+     * moved money. A logger failure there must not replace the response: the caller would read
+     * an error for a call that went through, and could send it again. Nor may a failure before
+     * the request stop it from being sent.
+     *
+     * @param  array<string, mixed>  $context
+     */
+    private function log(string $level, string $message, array $context): void
+    {
+        try {
+            $this->logger->log($level, $message, $context);
+        } catch (Throwable) {
+        }
     }
 
     /**
