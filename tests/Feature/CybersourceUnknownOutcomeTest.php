@@ -2,8 +2,6 @@
 
 declare(strict_types=1);
 
-use GuzzleHttp\Exception\ConnectException;
-use GuzzleHttp\Exception\NetworkTimeoutException;
 use GuzzleHttp\Exception\ResponseException;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\Request;
@@ -73,7 +71,7 @@ function unknownOutcomeReadTimeout(): ConnectionException
     return new ConnectionException(
         'cURL error 28: Operation timed out',
         0,
-        new NetworkTimeoutException('cURL error 28: Operation timed out', new Request('POST', 'https://apitest.cybersource.com/pts/v2/payments')),
+        guzzleReadTimeout('https://apitest.cybersource.com/pts/v2/payments'),
     );
 }
 
@@ -85,7 +83,7 @@ function unknownOutcomeConnectionRefused(): ConnectionException
     return new ConnectionException(
         'cURL error 7: Failed to connect',
         0,
-        new ConnectException('cURL error 7: Failed to connect', new Request('POST', 'https://apitest.cybersource.com/pts/v2/payments')),
+        guzzleConnectionRefused('https://apitest.cybersource.com/pts/v2/payments'),
     );
 }
 
@@ -478,7 +476,7 @@ it('holds a charge as pending when a 504 arrived but reading its body timed out'
 
     expect($result->status)->toBe(PaymentStatus::Pending)
         ->and($result->outcomeUnknown)->toBeTrue();
-});
+})->skip(! guzzleEight(), 'Guzzle 7 raises a timeout while reading the body as a ConnectException, with no response to return.');
 
 it('holds a charge as pending when a PSR-18 client of another kind loses the answer', function (): void {
     $failure = new class('Idle timeout reached') extends RuntimeException implements NetworkExceptionInterface

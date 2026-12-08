@@ -32,4 +32,4 @@ it('returns the response of an error whose body read failed instead of throwing'
 
     expect($response->status)->toBe(504)
         ->and($response->body)->toBe('<html>Gateway');
-});
+})->skip(! guzzleEight(), 'Guzzle 7 raises a timeout while reading the body as a ConnectException, with no response to return.');

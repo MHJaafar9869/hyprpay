@@ -3,6 +3,10 @@
 declare(strict_types=1);
 
 use Firebase\JWT\JWT;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\NetworkTimeoutException;
+use GuzzleHttp\Exception\TransferException;
+use GuzzleHttp\Psr7\Request;
 use Hyprpay\Payments\Application\PaymentGatewayFactory;
 use Hyprpay\Payments\Domain\Contract\CredentialResolver;
 use Hyprpay\Payments\Domain\Contract\HttpClient;
@@ -199,4 +203,46 @@ function hostedFieldsError(Closure $call): ?HostedFieldsError
 function captureContextWithJwk(?array $jwk = null): string
 {
     return fakeJwt(['flx' => ['jwk' => $jwk ?? testResultJwtPublicJwk()]]);
+}
+
+/**
+ * Whether the installed Guzzle is version 8, which has its own exception for each transport failure.
+ *
+ * PHP 8.2 installs Guzzle 7, which has none of them and raises a ConnectException carrying cURL's
+ * transfer info instead.
+ */
+function guzzleEight(): bool
+{
+    return class_exists(NetworkTimeoutException::class);
+}
+
+/**
+ * A read timeout after the request was written, as the installed Guzzle raises it.
+ *
+ * Guzzle 8 raises a NetworkTimeoutException. Guzzle 7 raises a ConnectException whose cURL info has a
+ * non-zero request_size, the record that the request was written. Either way the gateway may have
+ * processed the call.
+ */
+function guzzleReadTimeout(string $url = 'https://gateway.test/charge'): TransferException
+{
+    $request = new Request('POST', $url);
+
+    return guzzleEight()
+        ? new NetworkTimeoutException('cURL error 28: Operation timed out', $request)
+        : new ConnectException('cURL error 28: Operation timed out', $request, null, ['errno' => 28, 'request_size' => 412]);
+}
+
+/**
+ * A refused connection, as the installed Guzzle raises it: nothing was sent.
+ *
+ * Guzzle 8 raises a ConnectException only when no connection was made. Guzzle 7 raises one for
+ * timeouts too, so the cURL info with a request_size of zero is what records that nothing was sent.
+ */
+function guzzleConnectionRefused(string $url = 'https://gateway.test/charge'): ConnectException
+{
+    $request = new Request('POST', $url);
+
+    return guzzleEight()
+        ? new ConnectException('cURL error 7: Failed to connect', $request)
+        : new ConnectException('cURL error 7: Failed to connect', $request, null, ['errno' => 7, 'request_size' => 0]);
 }
