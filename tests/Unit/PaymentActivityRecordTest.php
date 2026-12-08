@@ -68,3 +68,21 @@ it('is successful only when the operation succeeded with a successful status', f
     'a record with no status' => [null, true, false],
     'a record with no outcome' => [PaymentStatus::Captured, null, false],
 ]);
+
+it('is paid only when the operation succeeded with a status that took money', function (?PaymentStatus $status, ?bool $success, bool $expected): void {
+    $record = PaymentActivityRecord::make('PaymentCharged', GatewayName::CybersourceUnifiedCheckout, $status, $success, 'ORD', 'txn', null, null, '2026-08-24T00:00:00+00:00');
+
+    expect($record->isPaid())->toBe($expected);
+})->with([
+    'a capture' => [PaymentStatus::Captured, true, true],
+    'an authorization' => [PaymentStatus::Authorized, true, true],
+    'a pending step that succeeded' => [PaymentStatus::Pending, true, false],
+    'a call with no known outcome' => [PaymentStatus::Pending, false, false],
+    'a refund' => [PaymentStatus::Refunded, true, false],
+    'a void' => [PaymentStatus::Voided, true, false],
+    'a reversal' => [PaymentStatus::Reversed, true, false],
+    'a decline' => [PaymentStatus::Declined, false, false],
+    'an unverified webhook reporting a capture' => [PaymentStatus::Captured, false, false],
+    'a record with no status' => [null, true, false],
+    'a record with no outcome' => [PaymentStatus::Captured, null, false],
+]);
