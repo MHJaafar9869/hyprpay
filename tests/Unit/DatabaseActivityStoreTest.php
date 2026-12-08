@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Hyprpay\Payments\Domain\Command\CaptureRequest;
 use Hyprpay\Payments\Domain\Command\ChargeRequest;
+use Hyprpay\Payments\Domain\Command\CheckoutSessionRequest;
 use Hyprpay\Payments\Domain\Enum\GatewayName;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Result\PaymentActivityRecord;
@@ -15,6 +16,7 @@ use Hyprpay\Payments\Infrastructure\Events\RecordingEventDispatcher;
 use Hyprpay\Payments\Infrastructure\Events\RecordingPaymentEventListener;
 use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\CybersourceUnifiedCheckoutGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\EventDispatchingGateway;
+use Hyprpay\Payments\Infrastructure\Gateway\Tamara\TamaraGateway;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
 use Illuminate\Database\Capsule\Manager as Capsule;
 use Illuminate\Database\ConnectionInterface;
@@ -142,8 +144,8 @@ it('groups attempts under one invoice per order reference and counts them', func
 
 it('records a payment only for successful outcomes', function (): void {
     [$write, , $connection] = databaseActivityStore();
-    $write->record(dbRecord('ok-1', 'ORD-1', PaymentStatus::Captured));
-    $write->record(dbRecord('ok-2', 'ORD-2', PaymentStatus::Captured));
+    $write->record(dbRecord('ok-1', 'ORD-1', PaymentStatus::Captured, 'PaymentCharged'));
+    $write->record(dbRecord('ok-2', 'ORD-2', PaymentStatus::Captured, 'PaymentCharged'));
     $write->record(dbRecord('no-1', 'ORD-3', PaymentStatus::Declined, 'PaymentCharged'));
 
     expect($connection->table('hyprpay_payments')->count())->toBe(2)
@@ -293,12 +295,16 @@ it('records no payment for a verified webhook that reports a payment still pendi
         ->and($connection->table('hyprpay_webhooks')->count())->toBe(1);
 });
 
-it('still records a payment for a verified webhook that reports a capture', function (): void {
+it('records no payment for a verified webhook that reports a payment taken', function (PaymentStatus $status): void {
     [$write, , $connection] = databaseActivityStore();
-    $write->record(PaymentActivityRecord::make('WebhookReceived', GatewayName::Fawry, PaymentStatus::Captured, true, null, 'txn_1', 'payment.captured', null, '2026-08-24T00:00:00+00:00'));
+    $write->record(PaymentActivityRecord::make('WebhookReceived', GatewayName::Fawry, $status, true, null, 'txn_1', 'payment.updated', null, '2026-08-24T00:00:00+00:00'));
 
-    expect($connection->table('hyprpay_payments')->count())->toBe(1);
-});
+    expect($connection->table('hyprpay_payments')->count())->toBe(0)
+        ->and($connection->table('hyprpay_webhooks')->count())->toBe(1);
+})->with([
+    'an authorization' => [PaymentStatus::Authorized],
+    'a capture' => [PaymentStatus::Captured],
+]);
 
 it('records a payment and marks the order paid for an outcome that took money', function (PaymentStatus $status): void {
     [$write, , $connection] = databaseActivityStore();
@@ -311,20 +317,173 @@ it('records a payment and marks the order paid for an outcome that took money', 
     'a capture' => [PaymentStatus::Captured],
 ]);
 
-it('records no payment for a refund, void or reversal and keeps a paid order paid', function (PaymentStatus $status, string $operation): void {
+/**
+ * Build a CyberSource activity record from its operation, outcome, ids and amount in US cents.
+ */
+function dbLedgerRecord(string $operation, PaymentStatus $status, ?string $transactionId, ?string $reference, ?int $amountMinor, ?string $orderReference = 'ORD-L', bool $success = true): PaymentActivityRecord
+{
+    $money = is_int($amountMinor) ? Money::minor($amountMinor, 'USD') : null;
+
+    return PaymentActivityRecord::make($operation, GatewayName::CybersourceUnifiedCheckout, $status, $success, $orderReference, $transactionId, $reference, $money, '2026-08-24T00:00:00+00:00');
+}
+
+/**
+ * Each ledger row as "transaction reference, status, amount in minor units", oldest first.
+ *
+ * @return list<string>
+ */
+function dbLedger(ConnectionInterface $connection): array
+{
+    return array_values(array_map(
+        static fn (object $row): string => "{$row->transaction_reference} {$row->status} {$row->amount_minor}",
+        $connection->table('hyprpay_payments')->orderBy('id')->get()->all(),
+    ));
+}
+
+/**
+ * The invoice of an order as "status, paid status, amount in minor units", or null when the order has none.
+ */
+function dbInvoice(ConnectionInterface $connection, string $orderReference = 'ORD-L'): ?string
+{
+    $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', $orderReference)->first();
+
+    return $invoice === null ? null : "{$invoice->status} {$invoice->paid_status} {$invoice->amount_minor}";
+}
+
+it('leaves the payment and the order amount as they were after a refund', function (): void {
     [$write, , $connection] = databaseActivityStore();
-    $write->record(dbRecord('t1', 'ORD-R', PaymentStatus::Captured, 'PaymentCharged'));
-    $write->record(dbRecord('t2', 'ORD-R', $status, $operation));
+    $write->record(dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000));
+    $write->record(dbLedgerRecord('PaymentCaptured', PaymentStatus::Captured, 'cap_1', 'auth_1', 10000));
+    $write->record(dbLedgerRecord('PaymentRefunded', PaymentStatus::Refunded, 'rf_1', 'cap_1', 3000));
+    $write->record(dbLedgerRecord('PaymentRefunded', PaymentStatus::Refunded, 'rf_2', 'auth_1', 2000));
 
-    $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-R')->first();
+    expect(dbLedger($connection))->toBe(['auth_1 captured 10000'])
+        ->and(dbInvoice($connection))->toBe('refunded paid 10000');
+});
 
-    expect($connection->table('hyprpay_payments')->count())->toBe(1)
-        ->and($invoice?->paid_status)->toBe('paid')
-        ->and($invoice?->status)->toBe($status->value);
+it('marks the payment a void or reversal released and keeps a paid order paid', function (string $operation, PaymentStatus $status): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000));
+    $write->record(dbLedgerRecord($operation, $status, 'rel_1', 'auth_1', null));
+
+    expect(dbLedger($connection))->toBe(["auth_1 {$status->value} 10000"])
+        ->and(dbInvoice($connection))->toBe("{$status->value} paid 10000");
 })->with([
-    'a refund' => [PaymentStatus::Refunded, 'PaymentRefunded'],
-    'a void' => [PaymentStatus::Voided, 'PaymentVoided'],
-    'a reversal' => [PaymentStatus::Reversed, 'AuthorizationReversed'],
+    'a void' => ['PaymentVoided', PaymentStatus::Voided],
+    'a reversal' => ['AuthorizationReversed', PaymentStatus::Reversed],
+]);
+
+it('keeps a voided hold and a later capture of another authorization on the same order apart', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000));
+    $write->record(dbLedgerRecord('PaymentVoided', PaymentStatus::Voided, 'void_1', 'auth_1', null));
+    $write->record(dbLedgerRecord('PaymentCaptured', PaymentStatus::Captured, 'cap_2', 'auth_2', 7000));
+
+    expect(dbLedger($connection))->toBe(['auth_1 voided 10000', 'auth_2 captured 7000'])
+        ->and(dbInvoice($connection))->toBe('captured paid 10000');
+});
+
+it('records the amount captured, not the amount authorized', function (int $captured): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000));
+    $write->record(dbLedgerRecord('PaymentCaptured', PaymentStatus::Captured, 'cap_1', 'auth_1', $captured));
+
+    expect(dbLedger($connection))->toBe(["auth_1 captured {$captured}"])
+        ->and((int) $connection->table('hyprpay_payments')->sum('amount_minor'))->toBe($captured)
+        ->and(dbInvoice($connection))->toBe('captured paid 10000');
+})->with([
+    'a hold incremented and captured for more' => [15000],
+    'a final capture below the hold' => [6000],
+    'a capture in full' => [10000],
+]);
+
+it('records one captured payment for a hosted checkout captured in two parts', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(PaymentActivityRecord::make('CheckoutSessionCreated', GatewayName::CybersourceUnifiedCheckout, null, null, 'ORD-L', 'sess_1', null, Money::minor(10000, 'USD'), '2026-08-24T00:00:00+00:00'));
+    $write->record(dbLedgerRecord('PaymentCaptured', PaymentStatus::Captured, 'cap_1', 'auth_1', 6000));
+    $write->record(dbLedgerRecord('PaymentCaptured', PaymentStatus::Captured, 'cap_2', 'auth_1', 4000));
+
+    expect(dbLedger($connection))->toBe(['auth_1 captured 10000'])
+        ->and(dbInvoice($connection))->toBe('captured paid 10000');
+});
+
+it('records one captured payment for a hold captured after a verified webhook reported it', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(PaymentActivityRecord::make('CheckoutSessionCreated', GatewayName::CybersourceUnifiedCheckout, null, null, 'ORD-L', 'sess_1', null, Money::minor(10000, 'USD'), '2026-08-24T00:00:00+00:00'));
+    $write->record(dbLedgerRecord('WebhookReceived', PaymentStatus::Authorized, 'auth_1', 'payments.payments.accept', null, null));
+    $write->record(dbLedgerRecord('PaymentCaptured', PaymentStatus::Captured, 'cap_1', 'auth_1', 10000));
+    $write->record(dbLedgerRecord('WebhookReceived', PaymentStatus::Captured, 'cap_1', 'payments.captures.accept', null, null));
+
+    expect(dbLedger($connection))->toBe(['auth_1 captured 10000'])
+        ->and($connection->table('hyprpay_webhooks')->count())->toBe(2)
+        ->and(dbInvoice($connection))->toBe('captured paid 10000');
+});
+
+it('records one captured payment for a Tamara order captured after its authorised webhook', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $http = (new FakeHttpClient)
+        ->queueJson(['order_id' => 'tam_1', 'checkout_id' => 'chk_1', 'checkout_url' => 'https://checkout.tamara.co/c/chk_1', 'status' => 'new'])
+        ->queueJson(['order_id' => 'tam_1', 'capture_id' => 'cap_1', 'status' => 'fully_captured']);
+    $events = new RecordingEventDispatcher;
+    $gateway = new EventDispatchingGateway(new TamaraGateway(testCredentials(['host' => 'api-sandbox.tamara.co']), $http), $events);
+
+    $gateway->createCheckoutSession(new CheckoutSessionRequest(money: Money::minor(10000, 'SAR'), orderReference: 'ORD-T', returnUrl: 'https://shop.test/return'));
+    $gateway->verifyWebhook((string) json_encode(['event_type' => 'order_authorised', 'order_id' => 'tam_1', 'order_status' => 'authorised']), ['Authorization' => (string) testCredentials()->webhookSecret]);
+    $gateway->capture(new CaptureRequest(transactionId: 'tam_1', money: Money::minor(10000, 'SAR'), orderReference: 'ORD-T'));
+
+    $listener = new RecordingPaymentEventListener($write);
+
+    foreach ($events->dispatched() as $event) {
+        $listener->handle($event);
+    }
+
+    expect($connection->table('hyprpay_webhooks')->value('status'))->toBe('authorized')
+        ->and(dbLedger($connection))->toBe(['tam_1 captured 10000'])
+        ->and(dbInvoice($connection, 'ORD-T'))->toBe('captured paid 10000');
+});
+
+it('records one captured payment for a capture recorded before its authorization', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbLedgerRecord('PaymentCaptured', PaymentStatus::Captured, 'cap_1', 'auth_1', 10000));
+    $write->record(dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000));
+
+    expect(dbLedger($connection))->toBe(['auth_1 captured 10000']);
+});
+
+it('leaves the payment as it was when the same event is recorded again', function (string $operation, PaymentStatus $status, string $transactionId, ?string $reference, ?int $amount, string $ledger): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000));
+    $write->record(dbLedgerRecord($operation, $status, $transactionId, $reference, $amount));
+    $write->record(dbLedgerRecord($operation, $status, $transactionId, $reference, $amount));
+
+    expect(dbLedger($connection))->toBe([$ledger])
+        ->and($connection->table('hyprpay_payment_attempts')->count())->toBe(3);
+})->with([
+    'a charge' => ['PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000, 'auth_1 authorized 10000'],
+    'a capture' => ['PaymentCaptured', PaymentStatus::Captured, 'cap_1', 'auth_1', 6000, 'auth_1 captured 6000'],
+    'a void' => ['PaymentVoided', PaymentStatus::Voided, 'void_1', 'auth_1', null, 'auth_1 voided 10000'],
+]);
+
+it('adds up partial captures a driver answers with the id of the hold they capture', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000));
+    $write->record(dbLedgerRecord('PaymentCaptured', PaymentStatus::Captured, 'auth_1', 'auth_1', 6000));
+    $write->record(dbLedgerRecord('PaymentCaptured', PaymentStatus::Captured, 'auth_1', 'auth_1', 4000));
+
+    expect(dbLedger($connection))->toBe(['auth_1 captured 10000']);
+});
+
+it('leaves the payment as it was for a capture, void or reversal whose outcome is unknown', function (string $operation): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000));
+    $write->record(dbLedgerRecord($operation, PaymentStatus::Pending, 'x_1', 'auth_1', 10000, 'ORD-L', false));
+
+    expect(dbLedger($connection))->toBe(['auth_1 authorized 10000'])
+        ->and(dbInvoice($connection))->toBe('pending paid 10000');
+})->with([
+    'a capture' => ['PaymentCaptured'],
+    'a void' => ['PaymentVoided'],
+    'a reversal' => ['AuthorizationReversed'],
 ]);
 
 it('marks an order paid from a CyberSource capture alone', function (): void {
@@ -380,11 +539,8 @@ it('records one payment for an authorization captured in two parts', function ()
     });
 
     $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-A')->first();
-    $payments = $connection->table('hyprpay_payments')->get();
 
-    expect($payments)->toHaveCount(1)
-        ->and($payments[0]->status)->toBe('authorized')
-        ->and((int) $payments[0]->amount_minor)->toBe(10000)
+    expect(dbLedger($connection))->toBe(['auth_1 captured 10000'])
         ->and((int) $connection->table('hyprpay_payments')->sum('amount_minor'))->toBe(10000)
         ->and($invoice?->paid_status)->toBe('paid')
         ->and($invoice?->status)->toBe('captured')
@@ -404,11 +560,11 @@ it('records no second payment for a capture of a recorded authorization sent wit
         $gateway->capture(new CaptureRequest(transactionId: 'auth_1', money: Money::minor(10000, 'USD'), idempotencyKey: 'c1'));
     });
 
-    expect($connection->table('hyprpay_payments')->count())->toBe(1)
-        ->and($connection->table('hyprpay_payments')->value('status'))->toBe('authorized');
+    expect(dbLedger($connection))->toBe(['auth_1 captured 10000'])
+        ->and($connection->table('hyprpay_payments')->value('invoice_id'))->not->toBeNull();
 });
 
-it('records each partial capture of a hold the store never saw authorized', function (): void {
+it('records one captured payment for the partial captures of a hold the store never saw authorized', function (): void {
     [$write, , $connection] = databaseActivityStore();
     $http = (new FakeHttpClient)
         ->queueJson(['id' => 'cap_1', 'status' => 'PENDING'], 201)
@@ -419,9 +575,6 @@ it('records each partial capture of a hold the store never saw authorized', func
         $gateway->capture(new CaptureRequest(transactionId: 'auth_1', money: Money::minor(4000, 'USD'), orderReference: 'ORD-H', idempotencyKey: 'c2'));
     });
 
-    $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-H')->first();
-
-    expect($connection->table('hyprpay_payments')->count())->toBe(2)
-        ->and((int) $connection->table('hyprpay_payments')->sum('amount_minor'))->toBe(10000)
-        ->and($invoice?->paid_status)->toBe('paid');
+    expect(dbLedger($connection))->toBe(['auth_1 captured 10000'])
+        ->and(dbInvoice($connection, 'ORD-H'))->toBe('captured paid 6000');
 });
