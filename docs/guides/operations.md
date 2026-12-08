@@ -398,7 +398,7 @@ A refusal is `{"success": false, "code": "...", "message": "..."}`:
 | `session_invalid` | 401 | No token, or a forged or altered one. Start a new session. |
 | `session_expired` | 401 | The session's time ran out (`GATEWAY_HOSTED_FIELDS_TTL`, 30 minutes by default). Start a new session, unless the order already has an outcome. |
 | `origin_not_allowed` | 403 | The page's origin is not the session's origin. |
-| `session_used` | 409 | The session already has a pay outcome; only `/pay` (which replays it) still answers. |
+| `session_used` | 409 | The session already has a pay outcome, so the order has one. Call `/pay`, which replays it, to read it, and never start a new session in reply: a new session is a new charge. Only an outcome that did not go through (declined or failed) lets a new session try another card; settle a pending one first. |
 | `too_many_attempts` | 429 | The session has used up its 3-D Secure enrollments. |
 | `invalid_request` | 422 | A body field is missing or malformed; the message names it. |
 | `payer_auth_required` | 409 | Pay came before a successful enrollment for this card, or with a stored result the driver refused as proof, or validate came for a card with no challenge in progress. |

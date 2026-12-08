@@ -8,10 +8,17 @@ namespace Hyprpay\Payments\Domain\Enum;
  * Stable, machine-readable reasons a hosted card fields call is refused.
  *
  * The backing value is the `code` the hosted fields routes answer with, so a merchant's page can
- * branch on it without parsing messages. The codes split into two groups: the session ones
- * (`session_invalid`, `session_expired`, `origin_not_allowed`, `session_used`,
- * `too_many_attempts`) mean the page needs a new session from the merchant's server, and the
- * rest are about the current attempt.
+ * branch on it without parsing messages. The codes split into three groups:
+ *
+ *  - `session_used` means the session already has a pay outcome, so its order has one too. Call
+ *    `/pay` to read it (a pay call replays the stored outcome, even after the session has
+ *    expired), and never start a new session for the order in reply to this code: a new session
+ *    is a new charge. Only an outcome that says the payment did not go through (declined or
+ *    failed) lets a new session try another card; a pending one must be settled first.
+ *  - The other session codes (`session_invalid`, `session_expired`, `origin_not_allowed`,
+ *    `too_many_attempts`) mean the page needs a new session from the merchant's server, unless
+ *    the order already has an outcome.
+ *  - The rest are about the current attempt.
  */
 enum HostedFieldsError: string
 {
