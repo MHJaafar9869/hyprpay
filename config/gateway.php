@@ -20,12 +20,15 @@ return [
     |--------------------------------------------------------------------------
     |
     | Applies to every gateway. Transient failures (HTTP 408/429/5xx and
-    | connection timeouts) are retried with exponential backoff, which is safe
-    | because requests are deterministic and carry idempotency keys. A driver can
-    | mark a call that has no key as not replayable (CyberSource does so for a
-    | POST or PATCH that moves money, such as a charge, capture or refund, sent
-    | without one): it is then retried only when the connection provably never
-    | opened. Set retries to 0 to disable.
+    | connection timeouts) are retried with exponential backoff. Requests are
+    | built deterministically, so the gateway deduplicates a retry when the call
+    | carries an idempotency key or another reference it deduplicates by (such
+    | as the order reference). Not every call carries one. A driver can mark a
+    | call with no key as not replayable (CyberSource does so for a POST or
+    | PATCH that moves money, such as a charge, capture or refund, sent without
+    | one): it is then retried only when the connection provably never opened.
+    | A keyless call its driver does not mark (a Tamara capture or refund, for
+    | example) is retried like any other. Set retries to 0 to disable.
     | Enable logging to record request/response metadata (never headers or
     | bodies) through the application's PSR-3 logger.
     |

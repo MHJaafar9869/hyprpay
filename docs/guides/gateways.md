@@ -857,9 +857,14 @@ and is retried only when the connection provably never opened. Every other call,
 `POST`s that only read (a transaction search, a capture context or Microform session, a BIN lookup,
 and the 3-D Secure setup, enrolment and validation steps), is retried as usual.
 
-The same retry layer serves every gateway, so when its retries run out, every driver, not only
-CyberSource, now gets the earliest attempt that may have reached the gateway (a failure after the
-request was sent, or a `500`, `502` or `504` answer) instead of the last attempt's failure.
+The same retry layer serves every gateway, so two of its rules hold for every driver, not only
+CyberSource. When its retries run out, the driver gets the earliest attempt that may have reached
+the gateway (a failure after the request was sent, or a `500`, `502` or `504` answer) instead of
+the last attempt's failure. When a retry after such an attempt is answered as a duplicate (`409`,
+or `400` with the reason `DUPLICATE_REQUEST`), the driver gets that earlier attempt instead of the
+duplicate answer. What the driver does with it is its own: CyberSource reports it as an unknown
+outcome, as above, and another driver may throw it. A duplicate answer to the first attempt
+reaches the driver as is, and only CyberSource reads it as an unknown outcome.
 
 **Behaviour change: `GatewayRequestException::isRetryable()` is `false` for `500`, `502` and
 `504`.** It is `true` only for `408`, `429` and `503`, which say the gateway did not handle the
