@@ -851,6 +851,14 @@ The same retry layer serves every gateway, so when its retries run out, every dr
 CyberSource, now gets the earliest attempt that may have reached the gateway (a failure after the
 request was sent, or a `500`, `502` or `504` answer) instead of the last attempt's failure.
 
+**Behaviour change: `GatewayRequestException::isRetryable()` is `false` for `500`, `502` and
+`504`.** It is `true` only for `408`, `429` and `503`, which say the gateway did not handle the
+request. It used to be `true` for `502` and `504` as well. After a `500`, `502` or `504` the
+request may have been processed, so an application that sends a call again whenever
+`isRetryable()` is `true` could charge, capture or refund twice. Reconcile such a call (by order
+reference, or with `timeoutVoid` or `timeoutReversal`) before you send it again. The automatic
+retries above do not read `isRetryable()` and are unchanged.
+
 Finally, `refreshPaymentStatus` asks CyberSource to re-check with the **processor**, for the
 alternative payment methods that settle asynchronously — unlike `getTransaction`, which reads
 CyberSource's own record. Reach for it when the record looks stale rather than merely unfinished.

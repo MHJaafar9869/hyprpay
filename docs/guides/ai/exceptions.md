@@ -39,7 +39,7 @@ Catch `GatewayException` to handle all SDK gateway errors in one place.
   - `static fromResponse(HttpResponse $response, string $context = ''): self` — builds from a failed gateway HTTP response. Decodes the JSON body, extracts a reason via `reason` → `message` → `status` keys, prefixes with `$context` (operation label). Message form: `"{context}: CyberSource returned HTTP {status} ({reason})."`
   - `static merchantCredentialsRejected(HttpResponse $response, string $context = ''): self`: builds from a 401/403. Message form: `"{context}: the gateway refused the merchant's API credentials or permissions (HTTP {status}). Check the credentials configured for this gateway; this is not an error in the request."` No part of the body enters the message. The CyberSource driver raises a 401/403 through this factory.
 - Methods:
-  - `isRetryable(): bool` — true for transient statuses `408, 429, 502, 503, 504`.
+  - `isRetryable(): bool`: true only for `408, 429, 503` (`RETRYABLE_STATUSES`), which say the gateway did not handle the request. False for `500, 502, 504`, after which a money call may have been processed (reconcile it before sending it again), and for every other status. Behaviour change: it used to return true for `502` and `504` as well.
   - `isMerchantCredentialFailure(): bool`: true for `401, 403`: the merchant's own API credentials or permissions were refused. Do not pass it through to your own client as that client's authorization error.
 - Private helper: `static extractReason(array $decoded): ?string` — returns first string among `reason`/`message`/`status`, else `null`.
 
