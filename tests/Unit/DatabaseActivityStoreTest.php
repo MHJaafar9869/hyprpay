@@ -226,3 +226,95 @@ it('prunes nothing when everything is inside the window', function (): void {
     expect($prune->prune(new DateTimeImmutable('2000-01-01T00:00:00+00:00')))->toBe(0)
         ->and($read->recent(10))->toHaveCount(1);
 });
+
+/**
+ * A charge on the given order whose outcome the gateway did not give: Pending, but not successful.
+ */
+function dbUnknownOutcomeRecord(string $transactionId, string $orderReference): PaymentActivityRecord
+{
+    return PaymentActivityRecord::make('PaymentCharged', GatewayName::CybersourceUnifiedCheckout, PaymentStatus::Pending, false, $orderReference, $transactionId, null, null, '2026-08-24T00:00:00+00:00');
+}
+
+it('records no payment and leaves the order unpaid when the outcome is unknown', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbUnknownOutcomeRecord('t1', 'ORD-U'));
+
+    $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-U')->first();
+
+    expect($connection->table('hyprpay_payments')->count())->toBe(0)
+        ->and($invoice?->paid_status)->toBe('unpaid')
+        ->and($invoice?->status)->toBe('pending');
+});
+
+it('settles an order whose outcome was unknown by the definite result that follows', function (PaymentStatus $definite, string $paidStatus, int $payments): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbUnknownOutcomeRecord('t1', 'ORD-U'));
+    $write->record(PaymentActivityRecord::make('PaymentCharged', GatewayName::CybersourceUnifiedCheckout, $definite, $definite->isSuccessful(), 'ORD-U', 't1', null, null, '2026-08-24T00:01:00+00:00'));
+
+    $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-U')->first();
+
+    expect($invoice?->paid_status)->toBe($paidStatus)
+        ->and($invoice?->status)->toBe($definite->value)
+        ->and((int) $invoice?->attempts_count)->toBe(2)
+        ->and($connection->table('hyprpay_payments')->count())->toBe($payments);
+})->with([
+    'an authorization' => [PaymentStatus::Authorized, 'paid', 1],
+    'a decline' => [PaymentStatus::Declined, 'unpaid', 0],
+]);
+
+it('records no payment and leaves the order unpaid for a pending step that succeeded', function (string $operation): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(PaymentActivityRecord::make($operation, GatewayName::CybersourceUnifiedCheckout, PaymentStatus::Pending, true, 'ORD-P', 'auth_1', null, null, '2026-08-24T00:00:00+00:00'));
+
+    $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-P')->first();
+
+    expect($connection->table('hyprpay_payments')->count())->toBe(0)
+        ->and($invoice?->paid_status)->toBe('unpaid')
+        ->and($invoice?->status)->toBe('pending');
+})->with([
+    'a 3-D Secure enrolment' => ['PayerAuthenticationEnrolled'],
+    'a 3-D Secure validation' => ['PayerAuthenticationValidated'],
+    'a redirect charge waiting on the payer' => ['PaymentCharged'],
+]);
+
+it('records no payment for a verified webhook that reports a payment still pending', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(PaymentActivityRecord::make('WebhookReceived', GatewayName::Fawry, PaymentStatus::Pending, true, null, 'txn_1', 'payment.updated', null, '2026-08-24T00:00:00+00:00'));
+
+    expect($connection->table('hyprpay_payments')->count())->toBe(0)
+        ->and($connection->table('hyprpay_webhooks')->count())->toBe(1);
+});
+
+it('still records a payment for a verified webhook that reports a capture', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(PaymentActivityRecord::make('WebhookReceived', GatewayName::Fawry, PaymentStatus::Captured, true, null, 'txn_1', 'payment.captured', null, '2026-08-24T00:00:00+00:00'));
+
+    expect($connection->table('hyprpay_payments')->count())->toBe(1);
+});
+
+it('records a payment and marks the order paid for an outcome that took money', function (PaymentStatus $status): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbRecord('t1', 'ORD-M', $status, 'PaymentCharged'));
+
+    expect($connection->table('hyprpay_payments')->count())->toBe(1)
+        ->and($connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-M')->first()?->paid_status)->toBe('paid');
+})->with([
+    'an authorization' => [PaymentStatus::Authorized],
+    'a capture' => [PaymentStatus::Captured],
+]);
+
+it('records no payment for a refund, void or reversal and keeps a paid order paid', function (PaymentStatus $status, string $operation): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbRecord('t1', 'ORD-R', PaymentStatus::Captured, 'PaymentCharged'));
+    $write->record(dbRecord('t2', 'ORD-R', $status, $operation));
+
+    $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-R')->first();
+
+    expect($connection->table('hyprpay_payments')->count())->toBe(1)
+        ->and($invoice?->paid_status)->toBe('paid')
+        ->and($invoice?->status)->toBe($status->value);
+})->with([
+    'a refund' => [PaymentStatus::Refunded, 'PaymentRefunded'],
+    'a void' => [PaymentStatus::Voided, 'PaymentVoided'],
+    'a reversal' => [PaymentStatus::Reversed, 'AuthorizationReversed'],
+]);

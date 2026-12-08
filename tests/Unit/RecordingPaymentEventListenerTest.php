@@ -105,6 +105,23 @@ it('records a webhook using the verified flag as the outcome', function (): void
         ->and($record->status)->toBe(PaymentStatus::Captured);
 });
 
+it('records a verified webhook or a 3-D Secure leg that reports Pending as not paid', function (): void {
+    $activity = new InMemoryPaymentActivity;
+    $listener = new RecordingPaymentEventListener($activity);
+
+    $listener->handle(new WebhookReceived(GatewayName::PayPal, new WebhookEvent(true, 'PAYMENT.CAPTURE.PENDING', 'WT-2', PaymentStatus::Pending)));
+    $listener->handle(new PayerAuthenticationEnrolled(GatewayName::CybersourceUnifiedCheckout, 'ORD-3', Money::minor(2599, 'USD'), new PayerAuthResult(true, 'AUTHENTICATION_SUCCESSFUL', authenticationTransactionId: 'auth_1')));
+    $listener->handle(new PaymentCharged(GatewayName::CybersourceUnifiedCheckout, 'ORD-3', Money::minor(2599, 'USD'), new PaymentResult(true, PaymentStatus::Authorized, 'txn_1')));
+
+    [$charge, $leg, $webhook] = $activity->records;
+
+    expect($webhook->success)->toBeTrue()
+        ->and($webhook->isPaid())->toBeFalse()
+        ->and($leg->success)->toBeTrue()
+        ->and($leg->isPaid())->toBeFalse()
+        ->and($charge->isPaid())->toBeTrue();
+});
+
 it('records a vaulting keyed by the customer reference', function (): void {
     $activity = new InMemoryPaymentActivity;
 

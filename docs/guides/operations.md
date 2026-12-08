@@ -166,6 +166,7 @@ orchestrate everything), CyberSource 3-D Secure is a three-step handshake:
    the subsequent `charge`.
 
 ```php
+use Hyprpay\Payments\Domain\Command\ChargeRequest;
 use Hyprpay\Payments\Domain\Command\PayerAuthEnrollRequest;
 use Hyprpay\Payments\Domain\Command\PayerAuthSetupRequest;
 use Hyprpay\Payments\Domain\Command\ValidatePayerAuthRequest;
@@ -202,7 +203,37 @@ if ($enroll->requiresChallenge()) {
     ));
     // $validated->consumerAuthenticationInformation carries the CAVV/ECI for the charge.
 }
+
+// The proof is the enrolment result only when it was frictionless. After a challenge it is the
+// validation result: an enrolment that asked for a challenge proves nothing yet.
+$proof = $enroll->requiresChallenge() ? $validated : $enroll;
+
+$result = $cybersource->charge(new ChargeRequest(
+    transientToken: $tokenFromWidget,
+    money: Money::minor(10000, 'EGP'),
+    orderReference: 'ORDER-123',
+    payerAuthResult: $proof, // the result this server got back, never browser input
+));
 ```
+
+**Pass the result itself as the proof.** `ChargeRequest::$payerAuthResult` takes the
+`PayerAuthResult` your server got back from `enrollPayerAuth` or `validatePayerAuth`. The result
+records a SHA-256 fingerprint of the transient token it was obtained for, and `charge` throws a
+`PaymentVerificationException`, before any call to CyberSource, when the charge's token is a
+different one. A pass earned by one card can then never be spent on another, nor on a copy of the
+token with edited claims. `charge` also throws, before any call, when the result does not prove the
+payer was authenticated: its `success` is `false` (the authentication failed, or its ECI was only
+attempted or not authenticated, see **ECI enforcement** below), it `requiresChallenge()` (an
+enrolment that asked for a challenge, which only the following `validatePayerAuth` can prove), or
+its `status` is not `AUTHENTICATION_SUCCESSFUL` (for example a `PENDING_AUTHENTICATION` that carries
+no `stepUpUrl`). The
+`consumerAuthenticationInformation` sent with the charge is built from that result alone, and when
+the charge sets no `commerceIndicator` the one the result calls for (its `indicator`, else its
+`ecommerceIndicator`, such as `vbv` or `spa`) is sent, so the payment is processed as authenticated. Keep the result server-side between the steps (in the session, for
+example), and send `transientToken` on `validatePayerAuth` too: a result validated without it
+records no token and is refused as proof. The raw `ChargeRequest::$consumerAuthentication` array
+still works and is forwarded as given, so it is the unverified path: never fill it from anything
+the browser posted.
 
 Passing `device` marks the enrollment's `deviceChannel` as `Browser` so the issuer
 risk-assesses the browser; richer device data earns a frictionless (no-challenge)

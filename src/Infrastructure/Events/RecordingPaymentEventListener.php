@@ -106,7 +106,8 @@ final readonly class RecordingPaymentEventListener
      * These legs move no money, so neither Authorized nor Captured fits: a leg that succeeded
      * leaves the payment in flight (Pending), and one that failed ended it (Failed). Pending
      * counts as successful in the dashboard's rate, which is the reading an operator wants —
-     * the step did what it was asked.
+     * the step did what it was asked. It never marks the order paid
+     * ({@see PaymentActivityRecord::isPaid()}), since no money was taken.
      */
     private function legStatus(bool $success): PaymentStatus
     {

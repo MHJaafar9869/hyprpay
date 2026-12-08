@@ -49,13 +49,14 @@ Method:
 | `$orderReference` | `?string` | `null` | Merchant order/reference for reconciliation |
 | `$billTo` | `?BillingAddress` | `null` | Billing address for the payer |
 | `$customer` | `?Customer` | `null` | Customer identity to associate |
-| `$consumerAuthentication` | `array<string,mixed>` | `[]` | 3DS cryptogram fields (cavv, eci, xid, …) when authenticated |
-| `$commerceIndicator` | `?string` | `null` | Commerce indicator overriding the default transaction type |
+| `$consumerAuthentication` | `array<string,mixed>` | `[]` | Unverified 3DS cryptogram fields (cavv, eci, xid, …), forwarded as given; ignored when `$payerAuthResult` is set. Never fill it from browser input |
+| `$commerceIndicator` | `?string` | `null` | Commerce indicator overriding the default transaction type. When unset and `$payerAuthResult` is given, the result's `indicator` (else its `ecommerceIndicator`) is sent |
 | `$deviceFingerprintId` | `?string` | `null` | Device fingerprint session id for fraud screening |
 | `$idempotencyKey` | `?string` | `null` | Idempotency key; defaults to the order reference when omitted |
 | `$dcc` | `?DccQuote` | `null` | DCC quote to bill the cardholder in their currency; set `money` to the quote's converted amount |
 | `$useRawFingerprintSessionId` | `bool` | `false` | When true, CyberSource uses the fingerprint session id exactly as sent (no merchant-prefixed lookup) |
 | `$installment` | `?Installment` | `null` | Issuer-funded installment plan to split the charge across (maps to `processingInformation.installment`) |
+| `$payerAuthResult` | `?PayerAuthResult` | `null` | Verified 3DS proof: the result this server got from `enrollPayerAuth`/`validatePayerAuth` for the same transient token. The charge throws `PaymentVerificationException` before any HTTP call when the token does not match, or when the result is not proof (`success` false, `requiresChallenge()`, or a `status` other than `AUTHENTICATION_SUCCESSFUL`), and the 3DS fields are built from this result alone |
 
 ### StoredCredentialChargeRequest
 `Hyprpay\Payments\Domain\Command\StoredCredentialChargeRequest` — charges a previously vaulted instrument (stored credential) for merchant- or customer-initiated transactions.
