@@ -59,10 +59,15 @@ it('never marks a keyless CyberSource call that moves money as replayable', func
     'reversal' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->reverseAuthorization(new ReversalRequest(transactionId: 'auth_1', money: Money::minor(2500, 'USD')))],
     'push funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->pushFunds(new PushFundsRequest(money: Money::minor(2500, 'USD'), cardNumber: '4111111111111111'))],
     'pull funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->pullFunds(new PullFundsRequest(money: Money::minor(2500, 'USD'), cardNumber: '4111111111111111'))],
-    'refund pull funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->refundPullFunds('aft_1')],
-    'reverse pull funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->reversePullFunds('aft_1')],
     'subscription reactivation billing missed cycles' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->activateSubscription('sub_1')],
     'subscription reactivation without missed cycles' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->activateSubscription('sub_1', processMissedPayments: false)],
+]);
+
+it('marks a pull refund or reversal replayable under the default key its transfer id gives it', function (Closure $call): void {
+    expect(replayabilityOf($call))->toBeTrue();
+})->with([
+    'refund pull funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->refundPullFunds('aft_1')],
+    'reverse pull funds' => [static fn (CybersourceUnifiedCheckoutGateway $gateway): mixed => $gateway->reversePullFunds('aft_1')],
 ]);
 
 it('never resends a subscription reactivation answered 504 through the retrying client', function (): void {

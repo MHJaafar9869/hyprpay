@@ -1342,6 +1342,10 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      *
      * A push whose outcome CyberSource did not give comes back pending with `outcomeUnknown` set
      * rather than failed (see {@see settleTransfer()}).
+     *
+     * The idempotency key is the request's own, else `push-funds:` followed by the merchant
+     * transaction id or, without one, the order reference ({@see followUpKey()}). The prefix keeps
+     * a push from sending the key of a pull, a charge or another call on the same reference.
      */
     public function pushFunds(PushFundsRequest $request): FundsTransferResult
     {
@@ -1349,7 +1353,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             CybersourceEndpoint::PushFundsTransfer->path(),
             FundsTransferPayload::push($request),
             'push funds transfer',
-            $request->idempotencyKey ?? $request->merchantTransactionId ?? $request->orderReference,
+            $request->idempotencyKey ?? $this->followUpKey('push-funds', $request->merchantTransactionId ?? $request->orderReference),
         ), 'push funds transfer');
     }
 
@@ -1366,6 +1370,11 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      *
      * A pull whose outcome CyberSource did not give comes back pending with `outcomeUnknown` set
      * rather than failed (see {@see settleTransfer()}).
+     *
+     * The idempotency key is the request's own, else `pull-funds:` followed by the merchant
+     * transaction id or, without one, the order reference ({@see followUpKey()}). The prefix keeps
+     * a pull from sending the key of the push it funds, a charge or another call on the same
+     * reference.
      */
     public function pullFunds(PullFundsRequest $request): FundsTransferResult
     {
@@ -1373,7 +1382,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             CybersourceEndpoint::PullFundsTransfer->path(),
             FundsTransferPayload::pull($request),
             'pull funds transfer',
-            $request->idempotencyKey ?? $request->merchantTransactionId ?? $request->orderReference,
+            $request->idempotencyKey ?? $this->followUpKey('pull-funds', $request->merchantTransactionId ?? $request->orderReference),
         ), 'pull funds transfer');
     }
 
@@ -1389,7 +1398,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      *
      * @param  string  $transferId  Identifier of the pull to refund.
      * @param  string|null  $orderReference  Merchant reference for reconciliation.
-     * @param  string|null  $idempotencyKey  So a retried refund does not return the money twice. Defaults to `refund-pull-funds:` followed by the order reference ({@see followUpKey()}), so it never repeats the key of the pull it refunds.
+     * @param  string|null  $idempotencyKey  So a retried refund does not return the money twice. Defaults to `refund-pull-funds:` followed by the transfer id ({@see followUpKey()}), so it never repeats the key of the pull it refunds, and two pulls on one order are refunded under keys of their own.
      */
     public function refundPullFunds(string $transferId, ?string $orderReference = null, ?string $idempotencyKey = null): FundsTransferResult
     {
@@ -1397,7 +1406,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             CybersourceEndpoint::PullFundsRefund->path($transferId),
             ['clientReferenceInformation' => ClientReference::block($orderReference, null, $transferId)],
             'refund pull funds',
-            $idempotencyKey ?? $this->followUpKey('refund-pull-funds', $orderReference),
+            $idempotencyKey ?? $this->followUpKey('refund-pull-funds', $transferId),
         ), 'refund pull funds');
     }
 
@@ -1413,7 +1422,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      *
      * @param  string  $transferId  Identifier of the pull to reverse.
      * @param  string|null  $orderReference  Merchant reference for reconciliation.
-     * @param  string|null  $idempotencyKey  So a retried reversal is not applied twice. Defaults to `reverse-pull-funds:` followed by the order reference ({@see followUpKey()}), so it never repeats the key of the pull it reverses.
+     * @param  string|null  $idempotencyKey  So a retried reversal is not applied twice. Defaults to `reverse-pull-funds:` followed by the transfer id ({@see followUpKey()}), so it never repeats the key of the pull it reverses, and two pulls on one order are reversed under keys of their own.
      */
     public function reversePullFunds(string $transferId, ?string $orderReference = null, ?string $idempotencyKey = null): FundsTransferResult
     {
@@ -1421,22 +1430,23 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             CybersourceEndpoint::PullFundsReversal->path($transferId),
             ['clientReferenceInformation' => ClientReference::block($orderReference, null, $transferId)],
             'reverse pull funds',
-            $idempotencyKey ?? $this->followUpKey('reverse-pull-funds', $orderReference),
+            $idempotencyKey ?? $this->followUpKey('reverse-pull-funds', $transferId),
         ), 'reverse pull funds');
     }
 
     /**
-     * The default idempotency key of a call that follows another call on the same reference.
+     * The default idempotency key of a call sent on a reference other calls may share.
      *
      * A timeout void or reversal names the merchant transaction id its original call was sent
-     * with, a pull's refund or reversal names the order reference the pull may have been sent
-     * under, and a credit names the order reference a charge on the same order defaults to. Any of
-     * these references may be the key the earlier call already used. CyberSource answers a
+     * with, a credit names the order reference a charge on the same order defaults to, and a push
+     * and the pull that funds it may carry the same merchant transaction id or order reference.
+     * Any of these references may be the key another call already used. CyberSource answers a
      * second request under a key it has seen as a duplicate, which reads as an unknown outcome
-     * ({@see UnknownOutcome}), so reusing that key would leave the follow-up call pending whatever
+     * ({@see UnknownOutcome}), so reusing that key would leave the later call pending whatever
      * became of it. The operation name in front keeps each call's default key its own while
-     * staying the same for every retry of that call. With no reference there is no key, and the
-     * call is sent once.
+     * staying the same for every retry of that call. A pull's refund or reversal is keyed by the
+     * pull's transfer id, so two pulls on one order are each refunded or reversed under a key of
+     * their own. With no reference there is no key, and the call is sent once.
      *
      * @param  string  $operation  Short name of the follow-up call, e.g. `timeout-void`.
      * @param  string|null  $reference  The reference the call is sent on.
