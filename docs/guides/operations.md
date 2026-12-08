@@ -345,8 +345,16 @@ pay. Send the same `bill_to` to enroll and pay.
   whose challenge is in progress, with the authentication id the server got at enrollment. With
   `requirePayerAuth` on (the default), paying without a successful result is refused with
   `payer_auth_required` or `payer_auth_failed`. Turn it off only when your CyberSource account
-  does not run 3-D Secure. The cryptogram of the card that paid is deleted once the outcome is
-  stored.
+  does not run 3-D Secure; a card that was never enrolled is then charged with no 3-D Secure
+  data. The cryptogram of the card that paid is deleted once the outcome is stored.
+- **Verified by the driver too.** The stored result is passed to the charge as
+  `ChargeRequest::$payerAuthResult`, the verified path described under
+  [3-D Secure (manual payer authentication)](#3-d-secure-manual-payer-authentication). The
+  CyberSource driver checks that the result was obtained for the charge's own transient token and
+  proves the payer was authenticated, and builds the charge's `consumerAuthenticationInformation`
+  and commerce indicator from it alone. A result it refuses is refused before anything is sent:
+  `/pay` answers `payer_auth_required`, no outcome is stored, and the session can still pay after
+  a new enrollment.
 - **One charge per session.** `pay` holds a lock, sends the session id as the idempotency key
   and merchant transaction id, and stores the outcome. A second call while the first is running
   gets `in_progress`; any later call replays the first answer, even after the session has
@@ -355,13 +363,24 @@ pay. Send the same `bill_to` to enroll and pay.
   session to try again.
 - **Limited attempts.** A session may start at most `GATEWAY_HOSTED_FIELDS_MAX_ENROLLMENTS`
   3-D Secure enrollments (5 by default); the next one is refused with `too_many_attempts`.
-- **Unknown outcomes are pending.** The outcome is failed only when CyberSource refused the
-  charge outright: HTTP 401, 403, 404, 422, or a 400 that is not a duplicate request. When the
-  answer is lost or unclear (a timeout, a 409 or duplicate request, a 429, a 5xx), the outcome
-  is stored and answered as `202` with `payment_pending`. Do not offer another payment. Reconcile
-  it by the order reference with `findSuccessfulTransactionByReference`, or cancel it blind with
+- **Unknown outcomes are pending.** When CyberSource gives no outcome for the charge (the
+  answer was lost, a `504`, a `500` or `502` with no CyberSource status, or a timeout reason in
+  the answer), the driver returns a `Pending` result with `outcomeUnknown` set instead of
+  throwing. A charge that throws is failed only when CyberSource refused it outright: HTTP 404,
+  422, a 400 that is not a duplicate request, or a 401 or 403 (see the next point). Any other
+  error (a 409 or duplicate request, a 429, another 5xx, a connection failure) leaves the outcome
+  unknown too. Either way the outcome is stored as `Pending` with `outcomeUnknown` set, logged
+  as a warning (`gateway.hosted_fields.outcome_unknown` for a returned result,
+  `gateway.hosted_fields.charge_error` for an error), and answered as `202` with
+  `payment_pending`, never as declined or failed. Do not offer another payment. Reconcile it by
+  the order reference with `findSuccessfulTransactionByReference`, or cancel it blind with
   `timeoutVoid` / `timeoutReversal` using the session id, which the charge carried as its
   merchant transaction id.
+- **A refused merchant login fails the charge.** A 401 or 403 means CyberSource refused your
+  own API credentials or permissions, not the payer's card. The outcome is stored as `Failed`
+  with no reason code, the page reads only that the payment did not go through, and the error
+  is logged at error level as `gateway.hosted_fields.merchant_credentials_rejected`. Fix the
+  credentials configured for the gateway; the payer needs a new session to try again.
 - **No error text on the page.** A failed step answers with a stable code and its default
   message. Exception text, URLs and gateway response bodies stay on the server: they are
   written to the package log channel, and for a charge the gateway's error body is the `raw`
@@ -379,7 +398,7 @@ A refusal is `{"success": false, "code": "...", "message": "..."}`:
 | `session_used` | 409 | The session already has a pay outcome; only `/pay` (which replays it) still answers. |
 | `too_many_attempts` | 429 | The session has used up its 3-D Secure enrollments. |
 | `invalid_request` | 422 | A body field is missing or malformed; the message names it. |
-| `payer_auth_required` | 409 | Pay came before a successful enrollment for this card, or validate came for a card with no challenge in progress. |
+| `payer_auth_required` | 409 | Pay came before a successful enrollment for this card, or with a stored result the driver refused as proof, or validate came for a card with no challenge in progress. |
 | `payer_auth_failed` | 422 | 3-D Secure did not succeed for this card. |
 | `in_progress` | 409 | A charge for this session is already running. |
 | `gateway_error` | 502 | CyberSource could not complete the step, or could not be reached. |
@@ -403,10 +422,11 @@ calls.
 ### Recording the payment
 
 Listen for `HostedFieldsCharged`. It carries the session id, the order reference, the amount,
-the `PaymentResult` (including a `Pending` result when the answer was lost) and `answered`.
-`PaymentCharged` also fires for the same charge when CyberSource returned a result
-(`answered` is `true`); when the charge raised an error, `HostedFieldsCharged` is the only event.
-Treat your gateway webhooks, not the browser, as the record of truth.
+the `PaymentResult` (a `Pending` one with `outcomeUnknown` set when the outcome is unknown) and
+`answered`. `PaymentCharged` also fires for the same charge when the driver returned a result
+(`answered` is `true`), a pending one with no known outcome included; when the charge raised an
+error, `HostedFieldsCharged` is the only event. Treat your gateway webhooks, not the browser, as
+the record of truth.
 
 Both events fire only while `gateway.events.enabled` is on (`GATEWAY_EVENTS`, on by default). With
 events off, nothing tells you about a hosted fields charge: read the outcome from the `/pay`
@@ -416,7 +436,8 @@ The checkout stores the outcome before it dispatches either event, so a listener
 change what the payer is told. A listener that throws is logged to the package log channel,
 and its event is dispatched again on the next `/pay` call for the session until it goes
 through. Delivery is therefore at least once: make your listener safe to run twice for the same
-session id. The package's own dashboard recorder writes one row per charge.
+session id. The package's own dashboard recorder writes one row per charge, and marks the order
+paid only for an authorized or captured result, never a pending one.
 
 You can also call `HostedFieldsCheckout` from your own controllers instead of the package routes:
 verify the token with `HostedFieldsTokens::verify($token, $request->header('Origin'))` and pass
