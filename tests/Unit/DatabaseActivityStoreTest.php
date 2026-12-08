@@ -579,7 +579,7 @@ it('records one captured payment for the partial captures of a hold the store ne
         ->and(dbInvoice($connection, 'ORD-H'))->toBe('captured paid 6000');
 });
 
-it('marks a held or one-step ledger row released, and leaves a partly captured one captured', function (array $records, string $ledger): void {
+it('marks a ledger row released only when a successful release can have freed it', function (array $records, string $ledger): void {
     [$write, , $connection] = databaseActivityStore();
 
     foreach ($records as $record) {
@@ -619,4 +619,12 @@ it('marks a held or one-step ledger row released, and leaves a partly captured o
         dbLedgerRecord('PaymentCaptured', PaymentStatus::Failed, 'cap_1', 'sale_1', 10000, success: false),
         dbLedgerRecord('PaymentVoided', PaymentStatus::Voided, 'void_1', 'sale_1', null),
     ], 'sale_1 voided 10000'],
+    'a sale captured in one step and reversed' => [fn (): array => [
+        dbLedgerRecord('PaymentCharged', PaymentStatus::Captured, 'sale_1', null, 10000),
+        dbLedgerRecord('AuthorizationReversed', PaymentStatus::Reversed, 'rev_1', 'sale_1', null),
+    ], 'sale_1 captured 10000'],
+    'a hold whose void was answered voided but not successful' => [fn (): array => [
+        dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000),
+        dbLedgerRecord('PaymentVoided', PaymentStatus::Voided, 'void_1', 'auth_1', null, success: false),
+    ], 'auth_1 authorized 10000'],
 ]);
