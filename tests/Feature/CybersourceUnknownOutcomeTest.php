@@ -2,7 +2,6 @@
 
 declare(strict_types=1);
 
-use GuzzleHttp\Exception\ResponseException;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response as Psr7Response;
@@ -463,10 +462,9 @@ it('reads a 500 that carries a CyberSource status from that status', function ()
         ->toThrow(GatewayRequestException::class);
 });
 
-it('holds a charge as pending when a 504 arrived but reading its body timed out', function (): void {
+it('holds a charge as pending when a 504 arrived but reading its body failed', function (): void {
     $factory = new Factory;
-    $factory->fake(static fn (LaravelRequest $request): mixed => Create::rejectionFor(new ResponseException(
-        'cURL error 28: Operation timed out after 30000 milliseconds',
+    $factory->fake(static fn (LaravelRequest $request): mixed => Create::rejectionFor(guzzleFailedBodyRead(
         $request->toPsrRequest(),
         new Psr7Response(504, ['Content-Type' => 'text/html'], '<html>'),
     )));
@@ -476,7 +474,7 @@ it('holds a charge as pending when a 504 arrived but reading its body timed out'
 
     expect($result->status)->toBe(PaymentStatus::Pending)
         ->and($result->outcomeUnknown)->toBeTrue();
-})->skip(! guzzleEight(), 'Guzzle 7 raises a timeout while reading the body as a ConnectException, with no response to return.');
+});
 
 it('holds a charge as pending when a PSR-18 client of another kind loses the answer', function (): void {
     $failure = new class('Idle timeout reached') extends RuntimeException implements NetworkExceptionInterface
