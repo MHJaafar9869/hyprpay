@@ -16,7 +16,9 @@ use Illuminate\Http\Request;
  * Each reader takes one field from the JSON body (dotted for nested objects), checks its type
  * and size, and refuses anything else with {@see HostedFieldsError::InvalidRequest} naming the
  * field. Fields the routes do not declare are never read, which is how an amount, a reference,
- * or 3-D Secure cryptogram fields posted by the browser are ignored.
+ * or 3-D Secure cryptogram fields posted by the browser are ignored. Only the JSON body is read,
+ * never the query string or a form body, so a transient token never travels in a URL that
+ * request logs keep.
  *
  * @internal
  */
@@ -87,7 +89,7 @@ trait ReadsHostedFieldsInput
      */
     private static function optionalString(Request $request, string $field, int $maxLength = 255): ?string
     {
-        $value = $request->input($field);
+        $value = $request->json($field);
 
         if (blank($value)) {
             return null;
@@ -105,7 +107,7 @@ trait ReadsHostedFieldsInput
      */
     private static function optionalInt(Request $request, string $field): ?int
     {
-        $value = $request->input($field);
+        $value = $request->json($field);
 
         if ($value === null) {
             return null;
@@ -123,7 +125,7 @@ trait ReadsHostedFieldsInput
      */
     private static function optionalBool(Request $request, string $field): ?bool
     {
-        $value = $request->input($field);
+        $value = $request->json($field);
 
         if ($value === null) {
             return null;
@@ -141,7 +143,7 @@ trait ReadsHostedFieldsInput
      */
     private static function assertObject(Request $request, string $field): void
     {
-        $value = $request->input($field);
+        $value = $request->json($field);
 
         if ($value !== null && ! is_array($value)) {
             throw self::invalid("The {$field} field must be an object.");

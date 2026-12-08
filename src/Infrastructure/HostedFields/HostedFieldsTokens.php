@@ -33,6 +33,8 @@ use Throwable;
  *
  * Verification checks the signature with the algorithm pinned to HS256, the issuer and
  * audience, the expiry, and that the request's `Origin` is the session's bound origin.
+ * {@see verifyIgnoringExpiry()} checks the same things except the expiry, for the two places an
+ * expired session still matters: replaying its pay outcome, and telling its page it expired.
  */
 final readonly class HostedFieldsTokens
 {
@@ -87,7 +89,35 @@ final readonly class HostedFieldsTokens
      */
     public function verify(string $token, ?string $origin): HostedFieldsSession
     {
-        $session = $this->toSession($this->claims($token));
+        return $this->presentedFrom($this->toSession($this->claims($token, allowExpired: false)), $origin);
+    }
+
+    /**
+     * Verify a client token like {@see verify()}, but accept one that has expired.
+     *
+     * The signature, issuer, audience, claim shapes, and origin are all checked; only the expiry
+     * is not. The returned session still reports {@see HostedFieldsSession::isExpired()}, so the
+     * checkout refuses every step with it. Use it only to replay a stored pay outcome, or to let
+     * the session's own page read a `session_expired` refusal.
+     *
+     * @param  string  $token  Client token from the `Authorization: Bearer` header.
+     * @param  string|null  $origin  The request's `Origin` header.
+     *
+     * @throws HostedFieldsException When the token is missing, forged, tampered with, or presented from another origin.
+     * @throws LogicException When no secret is configured.
+     */
+    public function verifyIgnoringExpiry(string $token, ?string $origin): HostedFieldsSession
+    {
+        return $this->presentedFrom($this->toSession($this->claims($token, allowExpired: true)), $origin);
+    }
+
+    /**
+     * The session, once the request's origin is checked against the one it is bound to.
+     *
+     * @throws HostedFieldsException When the origin is missing or is not the session's origin.
+     */
+    private function presentedFrom(HostedFieldsSession $session, ?string $origin): HostedFieldsSession
+    {
         $requestOrigin = HostedFieldsSession::normalizeOrigin($origin);
 
         if ($requestOrigin === null || ! hash_equals($session->origin, $requestOrigin)) {
@@ -101,11 +131,15 @@ final readonly class HostedFieldsTokens
      * Decode and verify the token's signature, lifetime, issuer, and audience.
      *
      * An expired token is reported as expired rather than invalid, so the page knows to ask the
-     * merchant's server for a new session; every other failure is reported as invalid.
+     * merchant's server for a new session; every other failure is reported as invalid. With
+     * `$allowExpired`, an expired token's claims are returned instead: the JWT library raises the
+     * expiry only after it has verified the signature, so they are as trustworthy as a live
+     * token's.
      *
+     * @param  bool  $allowExpired  Whether to accept a token past its expiry.
      * @return array<string, mixed>
      */
-    private function claims(string $token): array
+    private function claims(string $token, bool $allowExpired): array
     {
         if (blank($token)) {
             throw HostedFieldsException::because(HostedFieldsError::SessionInvalid);
@@ -115,8 +149,10 @@ final readonly class HostedFieldsTokens
 
         try {
             $claims = Value::array((array) JWT::decode($token, new Key($key, self::ALGORITHM)));
-        } catch (ExpiredException) {
-            throw HostedFieldsException::because(HostedFieldsError::SessionExpired);
+        } catch (ExpiredException $expiredException) {
+            $claims = $allowExpired
+                ? Value::array((array) $expiredException->getPayload())
+                : throw HostedFieldsException::because(HostedFieldsError::SessionExpired);
         } catch (Throwable) {
             throw HostedFieldsException::because(HostedFieldsError::SessionInvalid);
         }

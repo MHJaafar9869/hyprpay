@@ -7,7 +7,6 @@ namespace Hyprpay\Payments\Infrastructure\Http\Controllers;
 use Closure;
 use Hyprpay\Payments\Domain\Enum\HostedFieldsError;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
-use Hyprpay\Payments\Domain\Exception\GatewayException;
 use Hyprpay\Payments\Domain\Exception\HostedFieldsException;
 use Hyprpay\Payments\Domain\Exception\UnsupportedOperationException;
 use Hyprpay\Payments\Domain\Result\PayerAuthResult;
@@ -20,7 +19,10 @@ use Hyprpay\Payments\Infrastructure\Http\Requests\PayInput;
 use Hyprpay\Payments\Infrastructure\Http\Requests\TransientTokenInput;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use LogicException;
+use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpFoundation\Response;
+use Throwable;
 
 /**
  * The browser side of a hosted card fields payment.
@@ -37,9 +39,18 @@ final readonly class HostedFieldsController
     private const PENDING_MESSAGE = 'The payment result is not known yet. Do not pay again; the merchant will confirm it.';
 
     /**
-     * @param  HostedFieldsCheckout  $checkout  Runs the session's payment steps.
+     * What the page is told about a charge that did not go through and carries no message of its own.
      */
-    public function __construct(private HostedFieldsCheckout $checkout) {}
+    private const UNPAID_MESSAGE = 'The payment did not go through.';
+
+    /**
+     * @param  HostedFieldsCheckout  $checkout  Runs the session's payment steps.
+     * @param  LoggerInterface|null  $logger  Logger for the gateway errors answered as `gateway_error`, or null to log nothing.
+     */
+    public function __construct(
+        private HostedFieldsCheckout $checkout,
+        private ?LoggerInterface $logger = null,
+    ) {}
 
     /**
      * A fresh Microform capture context bound to the session's origin.
@@ -119,7 +130,8 @@ final readonly class HostedFieldsController
      * Answers 200 when the charge is authorized or captured; 402 with `payment_declined` or
      * `payment_failed` when it is not; and 202 with `payment_pending` when its outcome is not
      * known (the gateway's answer was lost, or the gateway holds it for review), in which case
-     * the page must not offer another payment. A repeated call replays the first answer.
+     * the page must not offer another payment. A repeated call replays the first answer, even
+     * once the session has expired.
      */
     public function pay(Request $request): JsonResponse
     {
@@ -185,7 +197,7 @@ final readonly class HostedFieldsController
                 'reference' => $reference,
                 'transaction_id' => $result->transactionId,
                 'reason_code' => $pending ? null : $result->code,
-                'message' => $pending ? self::PENDING_MESSAGE : $result->message,
+                'message' => $this->message($result, $paid, $pending),
             ],
         ], static fn (mixed $value): bool => $value !== null), match (true) {
             $paid => 200,
@@ -195,7 +207,31 @@ final readonly class HostedFieldsController
     }
 
     /**
+     * The message for a pay answer: the pending notice, the result's own message, or a default.
+     *
+     * A result built from a charge error carries no message (see {@see HostedFieldsCheckout::pay()}),
+     * so the page gets the default wording for an unpaid charge rather than anything the gateway
+     * or the transport said.
+     */
+    private function message(PaymentResult $result, bool $paid, bool $pending): ?string
+    {
+        return match (true) {
+            $pending => self::PENDING_MESSAGE,
+            filled($result->message) => $result->message,
+            $paid => null,
+            default => self::UNPAID_MESSAGE,
+        };
+    }
+
+    /**
      * Run an action, turning the package's refusals and gateway errors into JSON answers.
+     *
+     * Every error from a step keeps the stable JSON shape: any exception that is not one of the
+     * package's refusals (a gateway error, a connection failure, a timeout) is answered as
+     * `gateway_error` with its default message, so no exception text, URL, or response body
+     * reaches the page; it is logged instead. A {@see LogicException} is not caught: it means
+     * the package is misconfigured (no signing secret, a cache store without locks), which must
+     * fail loudly rather than look like a gateway outage.
      *
      * @param  Closure(): JsonResponse  $action
      */
@@ -207,7 +243,11 @@ final readonly class HostedFieldsController
             return HostedFieldsResponse::error($hostedFieldsException->error, $hostedFieldsException->getMessage());
         } catch (UnsupportedOperationException) {
             return HostedFieldsResponse::error(HostedFieldsError::GatewayUnsupported);
-        } catch (GatewayException) {
+        } catch (LogicException $logicException) {
+            throw $logicException;
+        } catch (Throwable $throwable) {
+            $this->logger?->error('gateway.hosted_fields.gateway_error', ['exception' => $throwable]);
+
             return HostedFieldsResponse::error(HostedFieldsError::GatewayError);
         }
     }

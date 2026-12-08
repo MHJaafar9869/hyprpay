@@ -713,9 +713,29 @@ it('reports a request the gateway refused outright as failed', function (): void
     $result = hostedFieldsCheckout($http)->pay(hostedFieldsSession(['requirePayerAuth' => false]), fakeJwt(['jti' => 'card-1']));
 
     expect($result->status)->toBe(PaymentStatus::Failed)
-        ->and($result->code)->toBe('MISSING_FIELD')
-        ->and($result->message)->toBe('Declined - The request is missing one or more fields');
+        ->and($result->code)->toBe('MISSING_FIELD');
 });
+
+it('keeps gateway and transport text out of an outcome built from a charge error, and in the event and the log', function (int $status, PaymentStatus $outcome): void {
+    $http = (new FakeHttpClient)->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'MISSING_FIELD', 'message' => 'Declined - The request is missing one or more fields'], $status);
+    $events = new RecordingEventDispatcher;
+    $logger = new MemoryLogger;
+    $checkout = hostedFieldsCheckout($http, $events, logger: $logger);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $first = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $replay = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect($first->status)->toBe($outcome)
+        ->and($first->message)->toBeNull()
+        ->and($replay->message)->toBeNull()
+        ->and(hostedFieldsChargedEvents($events)[0]->result->raw['message'])->toBe('Declined - The request is missing one or more fields')
+        ->and($logger->records[0]['message'])->toBe('gateway.hosted_fields.charge_error')
+        ->and($logger->records[0]['context']['session'])->toBe('session-1');
+})->with([
+    'a refused request' => [400, PaymentStatus::Failed],
+    'a server error' => [502, PaymentStatus::Pending],
+]);
 
 it('refuses every step of an expired session without calling the gateway', function (): void {
     $http = new FakeHttpClient;

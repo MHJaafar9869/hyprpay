@@ -12,7 +12,9 @@ use Hyprpay\Payments\Infrastructure\Events\RecordingEventDispatcher;
 use Hyprpay\Payments\Infrastructure\GatewayServiceProvider;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
+use Hyprpay\Payments\Infrastructure\Http\Controllers\HostedFieldsController;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
+use Hyprpay\Payments\Infrastructure\Http\Middleware\AuthenticateHostedFieldsSession;
 use Hyprpay\Payments\Tests\Support\ArrayConfig;
 use Hyprpay\Payments\Tests\Support\MemoryLogger;
 use Illuminate\Cache\ArrayStore;
@@ -20,6 +22,7 @@ use Illuminate\Cache\Repository;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
+use Illuminate\Http\Request;
 use Illuminate\Log\LogManager;
 
 /**
@@ -189,6 +192,18 @@ it('logs a failing charge listener to the package log channel', function (): voi
         ->and($logs->requested)->toBe(['hyprpay'])
         ->and($logs->logger->records)->toHaveCount(2)
         ->and($logs->logger->records[0]['message'])->toBe('gateway.hosted_fields.listener_failed');
+});
+
+it('logs a gateway error the routes answer as gateway_error to the package log channel', function (): void {
+    [$app, $http, , , , $logs] = hostedFieldsProviderContainer(['app' => ['key' => 'base64:app-key']]);
+    $http->queueJson(['reason' => 'SERVER_ERROR'], 500);
+    $request = Request::create('/hyprpay/hosted-fields/context', 'POST');
+    $request->attributes->set(AuthenticateHostedFieldsSession::SESSION, hostedFieldsSession());
+
+    $response = $app->make(HostedFieldsController::class)->context($request);
+
+    expect($response->getStatusCode())->toBe(502)
+        ->and(array_column($logs->logger->records, 'message'))->toBe(['gateway.hosted_fields.gateway_error']);
 });
 
 it('keeps hosted fields state in the configured cache store', function (?string $store): void {

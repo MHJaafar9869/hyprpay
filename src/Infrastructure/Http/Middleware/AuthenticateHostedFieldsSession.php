@@ -32,6 +32,12 @@ use Symfony\Component\HttpFoundation\Response;
  * the answer. A preflight carries no token, so it is answered only for an origin that a live
  * session was started for, and a refusal is readable only by such an origin, so the page can
  * tell an expired session from a network error.
+ *
+ * A correctly signed token whose session has expired, presented from its own origin, is
+ * handled apart. On the pay route it is let through, so the checkout can replay the stored
+ * outcome of a charge that was made in time (and refuse with `session_expired` when there is
+ * none). On every other route it is refused with `session_expired`, readable by the session's
+ * origin even when no live session is left for it.
  */
 final readonly class AuthenticateHostedFieldsSession
 {
@@ -39,6 +45,11 @@ final readonly class AuthenticateHostedFieldsSession
      * Request attribute the verified {@see HostedFieldsSession} is stored under.
      */
     public const SESSION = 'hyprpay.hosted_fields.session';
+
+    /**
+     * Name of the pay route, the one route an expired session may still reach.
+     */
+    private const PAY_ROUTE = 'hyprpay.hosted-fields.pay';
 
     /**
      * @param  HostedFieldsTokens  $tokens  Verifies the client token and its origin.
@@ -62,15 +73,58 @@ final readonly class AuthenticateHostedFieldsSession
             return $this->preflight($origin);
         }
 
+        $token = (string) $request->bearerToken();
+
         try {
-            $session = $this->tokens->verify((string) $request->bearerToken(), $origin);
+            $session = $this->tokens->verify($token, $origin);
         } catch (HostedFieldsException $hostedFieldsException) {
-            return $this->refuse($hostedFieldsException, $origin);
+            return $this->refuseOrReplay($request, $next, $hostedFieldsException, $token, $origin);
         }
 
+        return $this->pass($request, $next, $session);
+    }
+
+    /**
+     * Attach the session to the request, run it, and let the session's origin read the answer.
+     *
+     * @param  Closure(Request): Response  $next
+     */
+    private function pass(Request $request, Closure $next, HostedFieldsSession $session): Response
+    {
         $request->attributes->set(self::SESSION, $session);
 
         return HostedFieldsResponse::allowOrigin($next($request), $session->origin);
+    }
+
+    /**
+     * Answer a token that failed verification: replay on the pay route, or refuse.
+     *
+     * Only an expired token gets a second look, and only when it is correctly signed and
+     * presented from its own origin (see {@see HostedFieldsTokens::verifyIgnoringExpiry()}).
+     *
+     * @param  Closure(Request): Response  $next
+     */
+    private function refuseOrReplay(Request $request, Closure $next, HostedFieldsException $exception, string $token, ?string $origin): Response
+    {
+        $expired = $exception->error === HostedFieldsError::SessionExpired ? $this->expiredSession($token, $origin) : null;
+
+        return match (true) {
+            $expired instanceof HostedFieldsSession && $request->routeIs(self::PAY_ROUTE) => $this->pass($request, $next, $expired),
+            $expired instanceof HostedFieldsSession => HostedFieldsResponse::allowOrigin(HostedFieldsResponse::error($exception->error, $exception->getMessage()), $expired->origin),
+            default => $this->refuse($exception, $origin),
+        };
+    }
+
+    /**
+     * The session behind a correctly signed but expired token presented from its own origin, or null.
+     */
+    private function expiredSession(string $token, ?string $origin): ?HostedFieldsSession
+    {
+        try {
+            return $this->tokens->verifyIgnoringExpiry($token, $origin);
+        } catch (HostedFieldsException) {
+            return null;
+        }
     }
 
     /**

@@ -5,8 +5,10 @@ declare(strict_types=1);
 use Hyprpay\Payments\Application\PaymentGatewayFactory;
 use Hyprpay\Payments\Domain\Command\HostedFieldsSessionRequest;
 use Hyprpay\Payments\Domain\Contract\HttpClient;
+use Hyprpay\Payments\Domain\Enum\HostedFieldsError;
 use Hyprpay\Payments\Domain\Http\HttpRequest;
 use Hyprpay\Payments\Domain\Http\HttpResponse;
+use Hyprpay\Payments\Domain\ValueObject\HostedFieldsSession;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\GatewayServiceProvider;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
@@ -19,6 +21,7 @@ use Illuminate\Cache\Repository;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Events\Dispatcher;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Router;
 use Illuminate\Support\Facades\Facade;
@@ -134,6 +137,27 @@ function callHostedFields(Router $router, string $method, string $path, array $b
 function hostedFieldsJson(Response $response): array
 {
     return json_decode((string) $response->getContent(), true) ?? [];
+}
+
+/**
+ * Sign the session behind a client token again with an expiry in the past: the same token, once it has expired.
+ */
+function expiredHostedFieldsToken(string $token): string
+{
+    $tokens = new HostedFieldsTokens('test-secret');
+    $session = $tokens->verify($token, 'https://shop.example.com');
+
+    return $tokens->issue(new HostedFieldsSession(
+        id: $session->id,
+        reference: $session->reference,
+        money: $session->money,
+        gateway: $session->gateway,
+        origin: $session->origin,
+        expiresAt: new DateTimeImmutable('-1 minute'),
+        capture: $session->capture,
+        requirePayerAuth: $session->requirePayerAuth,
+        returnUrl: $session->returnUrl,
+    ));
 }
 
 /**
@@ -329,6 +353,110 @@ it('answers a declined charge with 402 and its reason', function (): void {
     expect($response->getStatusCode())->toBe(402)
         ->and(hostedFieldsJson($response))->toMatchArray(['success' => false, 'code' => 'payment_declined'])
         ->and(hostedFieldsJson($response)['data'])->toMatchArray(['status' => 'declined', 'reason_code' => 'INSUFFICIENT_FUND']);
+});
+
+it('reads the transient token from the JSON body only, never the query string', function (): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $http, requirePayerAuth: false);
+    $http->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+
+    $response = callHostedFields($router, 'POST', '/pay?transient_token='.fakeJwt(['jti' => 'card-1']), [], ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"]);
+
+    expect($response->getStatusCode())->toBe(422)
+        ->and(hostedFieldsJson($response)['code'])->toBe('invalid_request')
+        ->and(hostedFieldsJson($response)['message'])->toContain('transient_token')
+        ->and(hostedFieldsChargeCount($http))->toBe(0);
+});
+
+it('answers a step whose gateway call fails with gateway_error, and no exception text', function (): void {
+    $answers = new FakeHttpClient;
+    $http = new class($answers) implements HttpClient
+    {
+        public function __construct(private readonly FakeHttpClient $answers) {}
+
+        /**
+         * Answer from the queue, except that the enrollment call cannot connect.
+         */
+        public function send(HttpRequest $request): HttpResponse
+        {
+            if (str_contains($request->url, '/risk/v1/authentications')) {
+                throw new ConnectionException("cURL error 28: Operation timed out for {$request->url}");
+            }
+
+            return $this->answers->send($request);
+        }
+    };
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $answers);
+
+    $response = callHostedFields($router, 'POST', '/payer-auth/enroll', ['transient_token' => fakeJwt(['jti' => 'card-1'])], ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"]);
+
+    expect($response->getStatusCode())->toBe(502)
+        ->and(hostedFieldsJson($response))->toBe(['success' => false, 'code' => 'gateway_error', 'message' => HostedFieldsError::GatewayError->message()])
+        ->and($response->headers->get('Access-Control-Allow-Origin'))->toBe('https://shop.example.com');
+});
+
+it('answers a charge the gateway refused without passing on the gateway text', function (): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $http, requirePayerAuth: false);
+    $http->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'MISSING_FIELD', 'message' => 'Declined - The request is missing one or more fields'], 400);
+
+    $response = callHostedFields($router, 'POST', '/pay', ['transient_token' => fakeJwt(['jti' => 'card-1'])], ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"]);
+
+    expect($response->getStatusCode())->toBe(402)
+        ->and(hostedFieldsJson($response))->toMatchArray(['success' => false, 'code' => 'payment_failed'])
+        ->and(hostedFieldsJson($response)['data']['message'])->toBe('The payment did not go through.')
+        ->and((string) $response->getContent())->not->toContain('Declined');
+});
+
+it('lets the page of an expired session read session_expired, even with no live session left for its origin', function (): void {
+    $http = new FakeHttpClient;
+    [$router] = hostedFieldsRoutes($http);
+    $token = (new HostedFieldsTokens('test-secret'))->issue(hostedFieldsSession(['expiresAt' => new DateTimeImmutable('-1 minute')]));
+
+    $own = callHostedFields($router, 'POST', '/context', headers: ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"]);
+    $other = callHostedFields($router, 'POST', '/context', headers: ['Origin' => 'https://evil.example.com', 'Authorization' => "Bearer {$token}"]);
+
+    expect($own->getStatusCode())->toBe(401)
+        ->and(hostedFieldsJson($own)['code'])->toBe('session_expired')
+        ->and($own->headers->get('Access-Control-Allow-Origin'))->toBe('https://shop.example.com')
+        ->and($other->getStatusCode())->toBe(401)
+        ->and($other->headers->has('Access-Control-Allow-Origin'))->toBeFalse()
+        ->and($http->requestCount())->toBe(0);
+});
+
+it('replays a charge made in time to a pay call with the expired token, and refuses every other step', function (): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $http, requirePayerAuth: false);
+    $http->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    callHostedFields($router, 'POST', '/pay', ['transient_token' => $card], ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"]);
+    $expired = ['Origin' => 'https://shop.example.com', 'Authorization' => 'Bearer '.expiredHostedFieldsToken($token)];
+    $replay = callHostedFields($router, 'POST', '/pay', ['transient_token' => $card], $expired);
+    $enroll = callHostedFields($router, 'POST', '/payer-auth/enroll', headers: $expired);
+
+    expect($replay->getStatusCode())->toBe(200)
+        ->and(hostedFieldsJson($replay)['data'])->toMatchArray(['status' => 'authorized', 'transaction_id' => 'txn-1'])
+        ->and($replay->headers->get('Access-Control-Allow-Origin'))->toBe('https://shop.example.com')
+        ->and($enroll->getStatusCode())->toBe(401)
+        ->and(hostedFieldsJson($enroll)['code'])->toBe('session_expired')
+        ->and(hostedFieldsChargeCount($http))->toBe(1);
+});
+
+it('refuses a pay call with an expired token when the session was never charged', function (): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $http, requirePayerAuth: false);
+
+    $response = callHostedFields($router, 'POST', '/pay', ['transient_token' => fakeJwt(['jti' => 'card-1'])], ['Origin' => 'https://shop.example.com', 'Authorization' => 'Bearer '.expiredHostedFieldsToken($token)]);
+
+    expect($response->getStatusCode())->toBe(401)
+        ->and(hostedFieldsJson($response)['code'])->toBe('session_expired')
+        ->and(hostedFieldsChargeCount($http))->toBe(0);
 });
 
 it('refuses a malformed body with invalid_request and names the field', function (array $body, string $field): void {

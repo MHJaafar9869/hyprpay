@@ -41,6 +41,7 @@ use Hyprpay\Payments\Infrastructure\Events\RecordingPaymentEventListener;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
 use Hyprpay\Payments\Infrastructure\Http\ApiResponseRecorder;
+use Hyprpay\Payments\Infrastructure\Http\Controllers\HostedFieldsController;
 use Hyprpay\Payments\Infrastructure\Http\LaravelHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\LoggingHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\Middleware\AuthenticateHostedFieldsSession;
@@ -221,8 +222,9 @@ final class GatewayServiceProvider extends ServiceProvider
      *
      * The token secret falls back to the application key when no dedicated secret is set, and
      * the checkout's state lives in the configured cache store. Like the factory, the checkout
-     * dispatches events only while `gateway.events.enabled` is on, and logs a failing charge
-     * listener to the package's log channel. Its pay lock is held for as long as the HTTP
+     * dispatches events only while `gateway.events.enabled` is on. The checkout and the routes'
+     * controller log what they handle instead of throwing (a charge error, a failing charge
+     * listener, a gateway error) to the package's log channel. The checkout's pay lock is held for as long as the HTTP
      * transport can take to answer a charge (see {@see hostedFieldsLockSeconds()}).
      */
     private function registerHostedFields(): void
@@ -249,6 +251,10 @@ final class GatewayServiceProvider extends ServiceProvider
                 logger: self::packageLogger($app),
             );
         });
+
+        $this->app->when(HostedFieldsController::class)
+            ->needs(LoggerInterface::class)
+            ->give(static fn (Container $app): LoggerInterface => self::packageLogger($app));
     }
 
     /**

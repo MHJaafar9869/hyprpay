@@ -92,6 +92,19 @@ it('refuses an expired token as expired, not invalid', function (): void {
         ->toBe(HostedFieldsError::SessionExpired);
 });
 
+it('verifies an expired token, ignoring only its expiry, for a replay', function (): void {
+    $tokens = new HostedFieldsTokens('test-secret');
+    $expired = $tokens->issue(hostedFieldsSession(['expiresAt' => new DateTimeImmutable('-1 minute')]));
+
+    $session = $tokens->verifyIgnoringExpiry($expired, 'https://shop.example.com');
+
+    expect($session->id)->toBe('session-1')
+        ->and($session->isExpired())->toBeTrue()
+        ->and(hostedFieldsError(fn (): HostedFieldsSession => $tokens->verifyIgnoringExpiry($expired, 'https://evil.example.com')))->toBe(HostedFieldsError::OriginNotAllowed)
+        ->and(hostedFieldsError(fn (): HostedFieldsSession => $tokens->verifyIgnoringExpiry(tamperedHostedFieldsToken($expired, 'amount', 1), 'https://shop.example.com')))->toBe(HostedFieldsError::SessionInvalid)
+        ->and(hostedFieldsError(fn (): HostedFieldsSession => (new HostedFieldsTokens('another-secret'))->verifyIgnoringExpiry($expired, 'https://shop.example.com')))->toBe(HostedFieldsError::SessionInvalid);
+});
+
 it('refuses a token presented from any origin but the bound one', function (?string $origin): void {
     $tokens = new HostedFieldsTokens('test-secret');
     $token = $tokens->issue(hostedFieldsSession());

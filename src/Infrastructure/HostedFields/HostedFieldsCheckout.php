@@ -144,7 +144,7 @@ final readonly class HostedFieldsCheckout
      * @param  int  $ttlSeconds  How long a session and its client token stay valid, at most {@see MAX_TTL_SECONDS}.
      * @param  int  $payLockSeconds  How long a charge may hold the session's pay lock: longer than the transport can take to answer, retries included.
      * @param  int  $maxEnrollments  How many 3-D Secure enrollments one session may start.
-     * @param  LoggerInterface|null  $logger  Logger for what the checkout handles instead of throwing (a listener that fails on a charge event), or null to log nothing.
+     * @param  LoggerInterface|null  $logger  Logger for what the checkout handles instead of throwing (an error raised by the charge, a listener that fails on a charge event), or null to log nothing.
      */
     public function __construct(
         private PaymentGatewayFactory $gateways,
@@ -436,7 +436,7 @@ final readonly class HostedFieldsCheckout
             $result = $gateway->charge($request);
             $answered = true;
         } catch (Throwable $throwable) {
-            $result = $this->unansweredCharge($throwable);
+            $result = $this->unansweredCharge($session, $throwable);
             $answered = false;
         }
 
@@ -547,15 +547,31 @@ final readonly class HostedFieldsCheckout
 
     /**
      * The outcome a charge that threw stands for: failed when the gateway refused it, pending otherwise.
+     *
+     * The result carries no message, so nothing the gateway or the transport said can reach the
+     * payer through it or through a replay: whoever shows it uses the status's own wording. The
+     * detail stays on the server. The gateway's error body, when there is one, is the result's
+     * `raw` payload, which the charge events carry and the stored outcome does not; the error
+     * itself is logged with the session id and order reference.
      */
-    private function unansweredCharge(Throwable $throwable): PaymentResult
+    private function unansweredCharge(HostedFieldsSession $session, Throwable $throwable): PaymentResult
     {
-        if ($throwable instanceof GatewayRequestException && $this->refused($throwable)) {
+        $raw = $throwable instanceof GatewayRequestException ? $throwable->response : [];
+        $refused = $throwable instanceof GatewayRequestException && $this->refused($throwable);
+
+        $this->logger?->warning('gateway.hosted_fields.charge_error', [
+            'session' => $session->id,
+            'order' => $session->reference,
+            'refused' => $refused,
+            'exception' => $throwable,
+        ]);
+
+        if ($refused) {
             return new PaymentResult(
                 success: false,
                 status: PaymentStatus::Failed,
-                code: Value::nullableString($throwable->response['reason'] ?? null),
-                message: Value::nullableString($throwable->response['message'] ?? null) ?? $throwable->getMessage(),
+                code: Value::nullableString($raw['reason'] ?? null),
+                raw: $raw,
             );
         }
 
@@ -563,7 +579,7 @@ final readonly class HostedFieldsCheckout
             success: false,
             status: PaymentStatus::Pending,
             code: 'outcome_unknown',
-            message: $throwable->getMessage(),
+            raw: $raw,
         );
     }
 
