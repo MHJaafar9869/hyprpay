@@ -64,7 +64,7 @@ final readonly class GeideaCheckoutOptions implements CheckoutOptions
             operation: GeideaPaymentOperation::tryFrom(Value::string($options['operation'] ?? null)),
             initiatedBy: GeideaInitiatedBy::tryFrom(Value::string($options['initiated_by'] ?? null)),
             tokenId: Value::nullableString($options['token_id'] ?? null),
-            agreement: $agreementId === null ? null : new GeideaAgreement(
+            agreement: blank($agreementId) ? null : new GeideaAgreement(
                 $agreementId,
                 GeideaAgreementType::tryFrom(strtoupper(Value::string($options['agreement_type'] ?? null))) ?? GeideaAgreementType::Unscheduled,
             ),

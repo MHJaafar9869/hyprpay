@@ -208,6 +208,8 @@ it('masks wallet token data, encrypted card numbers, saved-card tokens and payer
         ],
         'paymentMethod' => ['cardholderName' => 'A Payer', 'expiryDate' => ['month' => '01', 'year' => '30'], 'brand' => 'Visa'],
         'customer' => ['email' => 'payer@example.test', 'firstName' => 'A', 'lastName' => 'Payer', 'phoneNumber' => '+201000000000'],
+        'billingAddress' => ['street' => '1 Test Street', 'city' => 'Cairo'],
+        'shippingAddress' => ['street' => '2 Test Street', 'city' => 'Giza'],
     ])), true);
 
     expect($decoded['walletData'])->toBe(Redactor::MASK)
@@ -218,5 +220,7 @@ it('masks wallet token data, encrypted card numbers, saved-card tokens and payer
         ->and($decoded['paymentMethod']['cardholderName'])->toBe(Redactor::MASK)
         ->and($decoded['paymentMethod']['expiryDate'])->toBe(Redactor::MASK)
         ->and($decoded['paymentMethod']['brand'])->toBe('Visa')
-        ->and($decoded['customer'])->toBe(['email' => Redactor::MASK, 'firstName' => Redactor::MASK, 'lastName' => Redactor::MASK, 'phoneNumber' => Redactor::MASK]);
+        ->and($decoded['customer'])->toBe(['email' => Redactor::MASK, 'firstName' => Redactor::MASK, 'lastName' => Redactor::MASK, 'phoneNumber' => Redactor::MASK])
+        ->and($decoded['billingAddress'])->toBe(Redactor::MASK)
+        ->and($decoded['shippingAddress'])->toBe(Redactor::MASK);
 });

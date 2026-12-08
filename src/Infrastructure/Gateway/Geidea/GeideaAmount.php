@@ -6,6 +6,7 @@ namespace Hyprpay\Payments\Infrastructure\Gateway\Geidea;
 
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaCurrency;
+use Hyprpay\Payments\Infrastructure\Support\Value;
 
 /**
  * An amount in the form Geidea takes it: a decimal with exactly two places, in a currency Geidea clears.
@@ -19,6 +20,10 @@ use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaCurrency;
 final readonly class GeideaAmount
 {
     private const SCALE = 2;
+
+    private const TOKEN_OPEN = '__GEIDEA_AMOUNT_';
+
+    private const TOKEN_CLOSE = '__';
 
     private function __construct(
         public int $minor,
@@ -58,14 +63,24 @@ final readonly class GeideaAmount
     }
 
     /**
-     * The amount as the JSON number Geidea's request bodies carry.
+     * A stand-in for the amount in a request body held as an array, which {@see self::spliceInto()}
+     * replaces with the exact decimal text once the body is encoded.
      *
-     * Exact for every two-place decimal PHP can hold: the float is parsed from the decimal string, and
-     * PHP encodes a float with the shortest representation that reads back to the same value.
+     * A float's JSON text depends on the `serialize_precision` setting, so a body holding one can write
+     * 0.1 as 0.10000000000000001. The decimal text is spliced in instead, as Geidea's signatures write it.
      */
-    public function jsonNumber(): float
+    public function jsonToken(): string
     {
-        return (float) $this->decimal();
+        return self::TOKEN_OPEN.$this->decimal().self::TOKEN_CLOSE;
+    }
+
+    /**
+     * An encoded JSON body with every {@see self::jsonToken()} replaced by its decimal text, as a bare
+     * number: `"__GEIDEA_AMOUNT_0.10__"` becomes `0.10`.
+     */
+    public static function spliceInto(string $json): string
+    {
+        return Value::string(preg_replace('/"'.self::TOKEN_OPEN.'(\d+\.\d{2})'.self::TOKEN_CLOSE.'"/', '$1', $json), $json);
     }
 
     /**

@@ -38,7 +38,7 @@ final class SessionPayload
         ], filled(...));
 
         return array_filter([
-            'amount' => $request->amount->jsonNumber(),
+            'amount' => $request->amount->jsonToken(),
             'currency' => $request->amount->currencyCode(),
             'timestamp' => $timestamp,
             'merchantReferenceId' => $request->merchantReferenceId,

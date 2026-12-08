@@ -19,10 +19,18 @@ it('writes minor units as the exact two-decimal major amount', function (int $mi
     'USD cents' => [99, 'USD', '0.99'],
 ]);
 
-it('carries the amount as a JSON number that reads back to the same decimal', function (): void {
-    $amount = GeideaAmount::fromMoney(Money::minor(12345, 'EGP'));
+it('splices the amount into an encoded body as its exact decimal text, whatever the float precision', function (): void {
+    $amount = GeideaAmount::fromMoney(Money::minor(10, 'EGP'));
+    $previous = ini_get('serialize_precision');
+    ini_set('serialize_precision', '17');
 
-    expect(json_encode(['amount' => $amount->jsonNumber()]))->toBe('{"amount":123.45}');
+    try {
+        $json = GeideaAmount::spliceInto((string) json_encode(['amount' => $amount->jsonToken(), 'note' => 'x']));
+    } finally {
+        ini_set('serialize_precision', (string) $previous);
+    }
+
+    expect($json)->toBe('{"amount":0.10,"note":"x"}');
 });
 
 it('widens a scale below two and narrows a higher one only when no digit is lost', function (): void {

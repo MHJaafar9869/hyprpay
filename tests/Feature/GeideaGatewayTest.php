@@ -352,6 +352,34 @@ it('charges a saved card customer-initiated as an internet payment', function ()
         ->and(geideaBody($http, 1)['initiatedBy'])->toBe('Internet');
 });
 
+it('charges a card saved under a recurring agreement as a recurring merchant-initiated payment', function (): void {
+    $http = (new FakeHttpClient)
+        ->queueJson(geideaSessionAnswer())
+        ->queueJson(geideaOrderAnswer());
+    $reference = (new GeideaSavedCard('tok-1', 'agr-1', GeideaAgreementType::Recurring))->reference();
+
+    $result = geideaGateway($http)->chargeStoredCredential(new StoredCredentialChargeRequest(
+        paymentInstrumentId: $reference,
+        money: Money::minor(12345, 'EGP'),
+        orderReference: 'ORDER-1',
+    ));
+
+    expect($reference)->toBe('tok-1|agr-1|RECURRING')
+        ->and($result->success)->toBeTrue()
+        ->and(geideaBody($http, 0)['cofAgreement'])->toBe(['id' => 'agr-1', 'type' => 'Recurring'])
+        ->and(geideaBody($http, 0)['agreementType'])->toBe('Recurring')
+        ->and(geideaBody($http, 1)['agreementType'])->toBe('RECURRING');
+});
+
+it('reads a saved card reference with or without an agreement type, and refuses an unknown one', function (): void {
+    expect(GeideaSavedCard::fromReference('tok-1|agr-1'))->toEqual(new GeideaSavedCard('tok-1', 'agr-1'))
+        ->and(GeideaSavedCard::fromReference('tok-1|agr-1|recurring')?->type)->toBe(GeideaAgreementType::Recurring)
+        ->and(GeideaSavedCard::fromReference('tok-1|agr-1|UNSCHEDULED')?->reference())->toBe('tok-1|agr-1')
+        ->and(GeideaSavedCard::fromReference('tok-1|agr-1|WEEKLY'))->toBeNull()
+        ->and(GeideaSavedCard::fromReference('tok-1|agr-1|RECURRING|x'))->toBeNull()
+        ->and(GeideaSavedCard::fromReference('tok-1|agr-1|'))->toBeNull();
+});
+
 it('refuses a saved card reference missing its agreement, before sending anything', function (): void {
     $http = new FakeHttpClient;
 
@@ -476,6 +504,21 @@ it("captures part of a hold, reading Geidea's empty answer as success", function
         ->and(geideaBody($http, 0)['captureAmount'])->toEqual(50);
 });
 
+it('reads a capture as done when the answer carries the captured order, and never on a mismatching or error-shaped 2xx', function (array $answer, PaymentStatus $status): void {
+    $http = (new FakeHttpClient)->queueJson($answer);
+
+    $result = geideaGateway($http)->capture(new CaptureRequest(transactionId: 'ord-123', money: Money::minor(5000, 'SAR')));
+
+    expect($result->status)->toBe($status)
+        ->and($result->success)->toBe($status === PaymentStatus::Captured);
+})->with([
+    'the captured order' => [geideaOrderAnswer(['detailedStatus' => 'Captured']), PaymentStatus::Captured],
+    'an order still only authorised' => [geideaOrderAnswer(['detailedStatus' => 'Authorized']), PaymentStatus::Pending],
+    'an order that failed' => [geideaOrderAnswer(['status' => 'Failed', 'detailedStatus' => 'Failed']), PaymentStatus::Failed],
+    'an error-shaped body with no codes' => [['message' => 'Something went wrong'], PaymentStatus::Pending],
+    'a success code with no order' => [['responseCode' => '000', 'detailedResponseCode' => '000'], PaymentStatus::Pending],
+]);
+
 it('reads a capture Geidea refuses as failed, with its code', function (): void {
     $http = (new FakeHttpClient)->queueJson(['responseCode' => '500', 'detailedResponseCode' => '001', 'responseMessage' => 'Payment capture failed', 'detailedResponseMessage' => 'Capture not allowed'], 400);
 
@@ -504,6 +547,27 @@ it('reads a capture the acquirer has not yet settled as pending', function (): v
 
     expect($result->success)->toBeFalse()
         ->and($result->status)->toBe(PaymentStatus::Pending);
+});
+
+it('writes amounts as exact decimal text in session, capture and refund bodies whatever the float precision', function (): void {
+    $previous = ini_get('serialize_precision');
+    ini_set('serialize_precision', '17');
+
+    try {
+        $http = (new FakeHttpClient)->queueJson(geideaSessionAnswer())->queueJson([])->queueJson(geideaOrderAnswer());
+        $gateway = geideaGateway($http);
+        $gateway->createCheckoutSession(new CheckoutSessionRequest(money: Money::minor(10, 'EGP'), orderReference: 'ORDER-1', returnUrl: 'https://shop.example.test/return'));
+        $gateway->capture(new CaptureRequest(transactionId: 'ord-123', money: Money::minor(10, 'SAR')));
+        $gateway->refund(new RefundRequest(transactionId: 'ord-123', money: Money::minor(10, 'EGP')));
+    } finally {
+        ini_set('serialize_precision', (string) $previous);
+    }
+
+    $bodies = array_map(static fn (HttpRequest $request): string => (string) $request->body, $http->recorded());
+
+    expect($bodies[0])->toContain('"amount":0.10,')
+        ->and($bodies[1])->toContain('"captureAmount":0.10')
+        ->and($bodies[2])->toContain('"refundAmount":0.10,');
 });
 
 it('refunds with a signed body in exact two-decimal form', function (): void {
@@ -558,6 +622,21 @@ it("voids an order, reading Geidea's empty answer as success", function (): void
         ->and(geideaBody($http, 0)['orderId'])->toBe('ord-123');
 });
 
+it('reads a void as done when the answer carries a voided or cancelled order, and never on a mismatching or error-shaped 2xx', function (array $answer, PaymentStatus $status): void {
+    $http = (new FakeHttpClient)->queueJson($answer);
+
+    $result = geideaGateway($http)->void(new VoidRequest(transactionId: 'ord-123'));
+
+    expect($result->status)->toBe($status)
+        ->and($result->success)->toBe($status === PaymentStatus::Voided);
+})->with([
+    'the voided order' => [geideaOrderAnswer(['detailedStatus' => 'Voided']), PaymentStatus::Voided],
+    'the cancelled order' => [geideaOrderAnswer(['status' => 'Cancelled', 'detailedStatus' => 'Cancelled']), PaymentStatus::Voided],
+    'an order still paid' => [geideaOrderAnswer(), PaymentStatus::Pending],
+    'an order that failed' => [geideaOrderAnswer(['status' => 'Failed', 'detailedStatus' => 'Failed']), PaymentStatus::Failed],
+    'an error-shaped body with no codes' => [['error' => 'Something went wrong'], PaymentStatus::Pending],
+]);
+
 it('reads a void Geidea refuses as failed and one it never answered as pending', function (): void {
     $refused = geideaGateway((new FakeHttpClient)->queueJson(['responseCode' => '900', 'detailedResponseCode' => '004'], 400))
         ->void(new VoidRequest(transactionId: 'ord-123'));
@@ -592,6 +671,15 @@ it('reads a part-captured paid order as pending money, not a full sale', functio
     expect(geideaGateway($http)->getTransaction('ord-123')->status)->toBe(PaymentStatus::Pending);
 });
 
+it('reads an authorised hold reported captured or partially captured as money taken', function (string $detailed, float $captured): void {
+    $http = (new FakeHttpClient)->queueJson(geideaOrderAnswer(['detailedStatus' => $detailed, 'totalCapturedAmount' => $captured]));
+
+    expect(geideaGateway($http)->getTransaction('ord-123')->status)->toBe(PaymentStatus::Captured);
+})->with([
+    'captured, part of the hold' => ['Captured', 50.0],
+    'partially captured' => ['PartiallyCaptured', 50.0],
+]);
+
 it('throws, rather than answering, when an order is not found or cannot be read', function (): void {
     $missing = (new FakeHttpClient)->queueJson(['responseCode' => '100', 'detailedResponseCode' => '011'], 404);
     $broken = (new FakeHttpClient)->queueBody('oops', 500);
@@ -610,7 +698,35 @@ it('finds an order by merchant reference and picks the one that took money', fun
 
     expect($found?->transactionId)->toBe('ord-paid')
         ->and($found?->status)->toBe(PaymentStatus::Captured)
-        ->and($http->lastRequest()?->url)->toBe('https://api.merchant.geidea.net/pgw/api/v1/direct/order?merchantReferenceId=ORDER-1');
+        ->and($http->lastRequest()?->url)->toBe('https://api.merchant.geidea.net/pgw/api/v1/direct/order?MerchantReferenceId=ORDER-1');
+});
+
+it('throws instead of returning null when the best order under a reference is still open', function (string $status, string $detailed): void {
+    $http = (new FakeHttpClient)->queueJson(['responseCode' => '000', 'detailedResponseCode' => '000', 'orders' => [
+        ['orderId' => 'ord-open', 'merchantReferenceId' => 'ORDER-1', 'status' => $status, 'detailedStatus' => $detailed, 'amount' => 123.45, 'currency' => 'EGP'],
+    ]]);
+
+    expect(fn (): ?TransactionSnapshot => geideaGateway($http)->findSuccessfulTransactionByReference('ORDER-1'))
+        ->toThrow(GatewayRequestException::class, 'still open');
+})->with([
+    'in progress' => ['InProgress', 'InProgress'],
+    'a status the driver cannot read' => ['Mystery', 'Mystery'],
+]);
+
+it('returns null from the successful-order lookup when every order under the reference ended without money', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['responseCode' => '000', 'detailedResponseCode' => '000', 'orders' => [
+        ['orderId' => 'ord-failed', 'merchantReferenceId' => 'ORDER-1', 'status' => 'Failed', 'detailedStatus' => 'Failed'],
+    ]]);
+
+    expect(geideaGateway($http)->findSuccessfulTransactionByReference('ORDER-1'))->toBeNull();
+});
+
+it('throws, and does not answer not found, when orders came back but none carries the requested reference', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['responseCode' => '000', 'detailedResponseCode' => '000', 'orders' => [
+        ['orderId' => 'ord-other', 'merchantReferenceId' => 'ORDER-2', 'status' => 'Success', 'detailedStatus' => 'Paid'],
+    ]]);
+
+    expect(fn (): ?TransactionSnapshot => geideaGateway($http)->searchTransaction('ORDER-1'))->toThrow(GatewayRequestException::class);
 });
 
 it('lists every order under a reference, newest first, and ignores orders under another reference', function (): void {
@@ -665,6 +781,18 @@ it('verifies a callback signed over the documented fields', function (): void {
         ->and($event->transactionId)->toBe('ord-123')
         ->and($event->status)->toBe(PaymentStatus::Captured);
 });
+
+it('reads a signed callback whose status is not Success as pending, whatever its unsigned detail claims', function (string $detailed): void {
+    $payload = json_decode(geideaCallback(['order' => ['status' => 'Failed']]), true);
+    $payload['signature'] = GeideaSignature::forCallback(geideaCredentials(), 'test_api_password', '123.45', 'EGP', 'ord-123', 'Failed', 'ORDER-1', '2026/01/02 03:04:05');
+    $payload['order']['detailedStatus'] = $detailed;
+    $payload['order']['totalCapturedAmount'] = 123.45;
+
+    $event = geideaGateway(new FakeHttpClient)->verifyWebhook((string) json_encode($payload), []);
+
+    expect($event->verified)->toBeTrue()
+        ->and($event->status)->toBe(PaymentStatus::Pending);
+})->with(['Paid', 'Authorized', 'Captured']);
 
 it('does not verify a tampered callback', function (array $overrides): void {
     $event = geideaGateway(new FakeHttpClient)->verifyWebhook(geideaCallback($overrides), []);

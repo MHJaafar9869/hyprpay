@@ -112,7 +112,7 @@ final readonly class GeideaClient
     private function encode(array $body): string
     {
         try {
-            return json_encode($body, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            return GeideaAmount::spliceInto(json_encode($body, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
         } catch (JsonException $jsonException) {
             throw new GatewayRequestException(
                 status: 0,

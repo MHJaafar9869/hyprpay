@@ -28,7 +28,7 @@ final class OrderOperationPayload
     {
         return array_filter([
             'orderId' => $orderId,
-            'captureAmount' => $amount->jsonNumber(),
+            'captureAmount' => $amount->jsonToken(),
             'callbackUrl' => $callbackUrl,
         ], filled(...));
     }
@@ -65,7 +65,7 @@ final class OrderOperationPayload
     {
         return array_filter([
             'orderId' => $orderId,
-            'refundAmount' => $amount->jsonNumber(),
+            'refundAmount' => $amount->jsonToken(),
             'callbackUrl' => $callbackUrl,
             'timestamp' => $timestamp,
             'signature' => GeideaSignature::forRefund($credentials, $timestamp, $amount->decimal(), $orderId),

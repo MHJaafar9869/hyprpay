@@ -35,7 +35,7 @@ final readonly class GeideaSession
     {
         $codes = GeideaResponseCodes::fromBody($body);
         $id = Value::nullableString(data_get($body, 'session.id'));
-        $opened = $codes->succeeded() && $id !== null;
+        $opened = $codes->succeeded() && filled($id);
 
         return new self(
             status: $opened ? GeideaCallStatus::Accepted : GeideaCallStatus::Refused,

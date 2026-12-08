@@ -39,8 +39,9 @@ final class GeideaLookupReader
      * A lookup by merchant reference trusts only the orders that carry that very reference, compared
      * without regard to case. An order under another reference is somebody else's money and is dropped.
      * An order that carries no reference at all cannot be checked, so the whole answer is no answer: it
-     * may be the one that took money. When none of the orders is ours the order is not found, provided
-     * the answer is otherwise clean.
+     * may be the one that took money. When orders came back but none carries the requested reference,
+     * that is no answer either: the answer does not say whether the order exists, so it is never read as
+     * "not found".
      *
      * @param  array<string, mixed>  $body
      */
@@ -55,15 +56,12 @@ final class GeideaLookupReader
         $ours = static fn (GeideaOrder $each): bool => blank($merchantReferenceId) || strcasecmp((string) $each->merchantReferenceId, $merchantReferenceId) === 0;
         $unchecked = array_filter($checked, static fn (GeideaOrder $each): bool => filled($merchantReferenceId) && blank($each->merchantReferenceId));
         $orders = self::distinct(array_values(array_filter($checked, $ours)));
-        $foreign = array_filter($checked, static fn (GeideaOrder $each): bool => ! $ours($each));
         $responseCode = GeideaResponseCodes::fromBody($body)->responseCode;
         $unreadable = in_array(null, $read, true);
-        $clean = ! $unreadable && (blank($responseCode) || $responseCode === '000');
 
         return match (true) {
             $unreadable, $unchecked !== [] => GeideaLookup::unreachable(),
             $orders !== [] => GeideaLookup::found($orders),
-            $foreign !== [] && $clean => GeideaLookup::notFound(),
             filled($listed) || filled($body['order'] ?? null) => GeideaLookup::unreachable(),
             filled($responseCode) && $responseCode !== '000' => GeideaLookup::unreachable(),
             default => GeideaLookup::notFound(),

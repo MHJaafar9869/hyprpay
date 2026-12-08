@@ -20,7 +20,13 @@ use Hyprpay\Payments\Infrastructure\Support\Value;
  */
 final readonly class GeideaOrder
 {
-    private const CAPTURED = ['paid', 'captured'];
+    private const PAID = ['paid'];
+
+    private const CAPTURED = ['captured'];
+
+    private const PARTLY_CAPTURED = ['partiallycaptured'];
+
+    private const CANCELLED = ['cancelled', 'canceled'];
 
     private const AUTHORIZED = ['authorized', 'authorised', 'preauthorized', 'preauthorised'];
 
@@ -115,7 +121,7 @@ final readonly class GeideaOrder
         $chosen = null;
 
         foreach ($orders as $candidate) {
-            $chosen = $chosen === null || $candidate->outranks($chosen) ? $candidate : $chosen;
+            $chosen = blank($chosen) || $candidate->outranks($chosen) ? $candidate : $chosen;
         }
 
         return $chosen;
@@ -147,12 +153,34 @@ final readonly class GeideaOrder
             in_array($detailed, self::VOIDED, true) => GeideaOrderState::Voided,
             in_array($detailed, self::REFUNDED, true) => GeideaOrderState::Refunded,
             in_array($detailed, self::PARTLY_REFUNDED, true) => GeideaOrderState::PartlyRefunded,
-            in_array($detailed, self::CAPTURED, true) && $this->capturedInFull() => GeideaOrderState::Captured,
+            in_array($detailed, self::PAID, true) && $this->capturedInFull() => GeideaOrderState::Captured,
+            in_array($detailed, self::CAPTURED, true) => GeideaOrderState::Captured,
+            in_array($detailed, self::PARTLY_CAPTURED, true) && ($this->totalCaptured ?? 0) > 0 => GeideaOrderState::Captured,
             in_array($detailed, self::AUTHORIZED, true) => GeideaOrderState::Authorized,
             in_array($detailed, self::FAILED, true), in_array($status, self::FAILED, true) => GeideaOrderState::Failed,
             in_array($detailed, self::PENDING, true), in_array($status, self::PENDING, true) => GeideaOrderState::Pending,
             default => GeideaOrderState::Unknown,
         };
+    }
+
+    /**
+     * What a signed callback proves about the order. Only `status` is covered by the callback's
+     * signature; `detailedStatus` and the captured total are not, so they cannot be trusted to say that
+     * money moved. A callback whose signed status is not "Success" is read as pending, which sends the
+     * caller to look the order up, and never as captured or authorised.
+     */
+    public function callbackState(): GeideaOrderState
+    {
+        return $this->normalise($this->status) === 'success' ? $this->state() : GeideaOrderState::Pending;
+    }
+
+    /**
+     * Whether Geidea reports the order as cancelled, a state the driver files under failed.
+     */
+    public function cancelled(): bool
+    {
+        return in_array($this->normalise($this->detailedStatus), self::CANCELLED, true)
+            || in_array($this->normalise($this->status), self::CANCELLED, true);
     }
 
     /**
@@ -163,7 +191,7 @@ final readonly class GeideaOrder
     {
         $currency = GeideaCurrency::tryFromCode($this->currency);
 
-        return $this->amount === null || ! $currency instanceof GeideaCurrency ? null : Money::minor($this->amount, $currency->value);
+        return blank($this->amount) || ! $currency instanceof GeideaCurrency ? null : Money::minor($this->amount, $currency->value);
     }
 
     /**
@@ -185,11 +213,12 @@ final readonly class GeideaOrder
      * A sale reported paid still has to show the whole amount captured. When Geidea leaves the captured
      * total out, or reports it as 0 as its list samples do for a paid order, the paid status is all
      * there is to go on; when it reports something between 0 and the order's amount, the merchant did
-     * not receive the payment in full.
+     * not receive the payment in full. This rule is for a sale alone: an authorised hold reported as
+     * captured or partially captured is money taken whatever part of the hold was captured.
      */
     private function capturedInFull(): bool
     {
-        return ($this->totalCaptured ?? 0) === 0 || ($this->amount !== null && $this->totalCaptured >= $this->amount);
+        return ($this->totalCaptured ?? 0) === 0 || (filled($this->amount) && $this->totalCaptured >= $this->amount);
     }
 
     /**

@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace Hyprpay\Payments\Infrastructure\Gateway\Geidea\Concerns;
 
+use Closure;
 use Hyprpay\Payments\Domain\Enum\PaymentStatus;
 use Hyprpay\Payments\Domain\Result\PaymentResult;
 use Hyprpay\Payments\Domain\Result\TransactionSnapshot;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaCallStatus;
+use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaOrderState;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaOperationResult;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaOrder;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\GeideaReply;
@@ -79,40 +81,57 @@ trait MapsGeideaResults
 
     /**
      * Map the answer to a capture or void on an existing order into a PaymentResult.
+     *
+     * @param  Closure(GeideaOrder): bool  $confirms  Whether an order the answer carries is in the state the operation was meant to reach.
      */
-    private function followUpResult(GeideaOperationResult $result, PaymentStatus $done, string $orderId): PaymentResult
+    private function followUpResult(GeideaOperationResult $result, PaymentStatus $done, string $orderId, Closure $confirms): PaymentResult
     {
-        $status = $this->followUpStatus($result, $done);
+        $status = $this->followUpStatus($result, $done, $confirms);
 
         return new PaymentResult(
             success: $status === $done,
             status: $status,
             transactionId: $result->order->orderId ?? $orderId,
             code: $result->reasonCode(),
-            message: $this->followUpMessage($result),
+            message: $this->followUpMessage($result, $status),
             raw: $result->payload,
         );
     }
 
     /**
-     * The status of a follow-up operation: done when accepted, failed when refused, pending when no
-     * answer came, because a capture, void or refund that may have been carried out is not a failure.
+     * The status of a follow-up operation. A refused answer is failed and no answer is pending, because
+     * a capture, void or refund that may have been carried out is not a failure.
+     *
+     * Without `$confirms` (a refund) an accepted answer is done. With it (capture and void) a 2xx is
+     * done only when the answer is Geidea's empty object, or carries an order in the state the operation
+     * should have produced. An order in another state is failed when Geidea reports it failed, and
+     * pending otherwise; any other body, such as an error-shaped one with no response code, is pending,
+     * because nothing in it says the operation happened.
+     *
+     * @param  (Closure(GeideaOrder): bool)|null  $confirms  Whether an order the answer carries is in the state the operation was meant to reach.
      */
-    private function followUpStatus(GeideaOperationResult $result, PaymentStatus $done): PaymentStatus
+    private function followUpStatus(GeideaOperationResult $result, PaymentStatus $done, ?Closure $confirms = null): PaymentStatus
     {
-        return match ($result->status) {
-            GeideaCallStatus::Accepted => $done,
-            GeideaCallStatus::Refused => PaymentStatus::Failed,
-            GeideaCallStatus::Unreachable => PaymentStatus::Pending,
+        $order = $result->order;
+
+        return match (true) {
+            $result->status === GeideaCallStatus::Unreachable => PaymentStatus::Pending,
+            $result->status === GeideaCallStatus::Refused => PaymentStatus::Failed,
+            ! $confirms instanceof Closure => $done,
+            $order instanceof GeideaOrder && $confirms($order) => $done,
+            $order instanceof GeideaOrder && $order->state() === GeideaOrderState::Failed => PaymentStatus::Failed,
+            $order instanceof GeideaOrder, $result->payload !== [] => PaymentStatus::Pending,
+            default => $done,
         };
     }
 
     /**
-     * Geidea's wording for a follow-up, or the instruction to check the order when no answer came.
+     * Geidea's wording for a follow-up, or the instruction to check the order when the outcome is not
+     * known.
      */
-    private function followUpMessage(GeideaOperationResult $result): string
+    private function followUpMessage(GeideaOperationResult $result, PaymentStatus $status): string
     {
-        return $result->status === GeideaCallStatus::Unreachable
+        return $status === PaymentStatus::Pending
             ? 'Geidea did not confirm the outcome. Check the order before repeating the operation.'
             : $result->message();
     }

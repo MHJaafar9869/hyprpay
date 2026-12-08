@@ -28,6 +28,7 @@ use Hyprpay\Payments\Domain\ValueObject\GatewayCredentials;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Concerns\MapsGeideaResults;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaEndpoint;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaInitiatedBy;
+use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaOrderState;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Enums\GeideaPaymentOperation;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Payloads\ApplePayPayload;
 use Hyprpay\Payments\Infrastructure\Gateway\Geidea\Payloads\DirectCardPayload;
@@ -161,7 +162,7 @@ final class GeideaGateway extends AbstractPaymentGateway
             language: $request->language,
         ));
 
-        return $session->id === null
+        return blank($session->id)
             ? $this->sessionFailure($session)
             : $this->payWithCard($request, $session->id, $callbackUrl);
     }
@@ -171,7 +172,8 @@ final class GeideaGateway extends AbstractPaymentGateway
      *
      * Pre-authorisation with a later capture exists on the Saudi platform alone, and Geidea enables it
      * merchant by merchant. Capture answers a success with an empty object, so an empty 2xx is a success
-     * here; any other unreadable answer is pending, never success.
+     * here, as is an answer whose order reads captured; any other answer is pending (or failed when
+     * Geidea refuses it), never success.
      */
     public function capture(CaptureRequest $request): PaymentResult
     {
@@ -180,7 +182,12 @@ final class GeideaGateway extends AbstractPaymentGateway
             OrderOperationPayload::capture($request->transactionId, GeideaAmount::fromMoney($request->money), $this->callbackUrl(null)),
         ), emptyAnswerIsSuccess: true);
 
-        return $this->followUpResult($outcome, PaymentStatus::Captured, $request->transactionId);
+        return $this->followUpResult(
+            $outcome,
+            PaymentStatus::Captured,
+            $request->transactionId,
+            static fn (GeideaOrder $order): bool => $order->state() === GeideaOrderState::Captured,
+        );
     }
 
     /**
@@ -209,14 +216,16 @@ final class GeideaGateway extends AbstractPaymentGateway
             status: $status,
             refundId: $outcome->order->orderId ?? $request->transactionId,
             code: $outcome->reasonCode(),
-            message: $this->followUpMessage($outcome),
+            message: $this->followUpMessage($outcome, $status),
             raw: $outcome->payload,
         );
     }
 
     /**
      * Void a Geidea order, releasing a pre-authorisation or cancelling a payment before it settles.
-     * Void answers a success with an empty object, so an empty 2xx is a success here.
+     * Void answers a success with an empty object, so an empty 2xx is a success here, as is an answer
+     * whose order reads voided or cancelled; any other answer is pending (or failed when Geidea refuses
+     * it), never success.
      */
     public function void(VoidRequest $request): PaymentResult
     {
@@ -225,15 +234,21 @@ final class GeideaGateway extends AbstractPaymentGateway
             OrderOperationPayload::void($request->transactionId, $this->callbackUrl(null)),
         ), emptyAnswerIsSuccess: true);
 
-        return $this->followUpResult($outcome, PaymentStatus::Voided, $request->transactionId);
+        return $this->followUpResult(
+            $outcome,
+            PaymentStatus::Voided,
+            $request->transactionId,
+            static fn (GeideaOrder $order): bool => $order->state() === GeideaOrderState::Voided || $order->cancelled(),
+        );
     }
 
     /**
      * Charge a saved card, customer or merchant initiated, in a session that fixes the amount.
      *
-     * `paymentInstrumentId` is a {@see GeideaSavedCard} reference (`token|agreement`), because Geidea
-     * requires every merchant-initiated charge to reuse the agreement id the card was saved under. A
-     * reference missing either half is refused before any request. A merchant-initiated charge
+     * `paymentInstrumentId` is a {@see GeideaSavedCard} reference (`token|agreement`, or
+     * `token|agreement|RECURRING` for a card saved under a recurring agreement), because Geidea requires
+     * every merchant-initiated charge to reuse the agreement the card was saved under. A reference
+     * missing either half, or naming an unknown agreement type, is refused before any request. A merchant-initiated charge
      * (`CredentialInitiator::Merchant`) is sent as `Merchant`; a customer-initiated one as `Internet`.
      * `orderReference` is required and is the session's merchant reference, unique per attempt.
      */
@@ -242,7 +257,7 @@ final class GeideaGateway extends AbstractPaymentGateway
         $saved = GeideaSavedCard::fromReference($request->paymentInstrumentId) ?? throw new GatewayRequestException(
             status: 0,
             responseBody: '',
-            message: "A Geidea saved card is referenced as 'token|agreement'; both halves are required.",
+            message: "A Geidea saved card is referenced as 'token|agreement' or 'token|agreement|TYPE', with TYPE one of UNSCHEDULED or RECURRING.",
         );
         $reference = $this->requireReference($request->orderReference);
         $callbackUrl = $this->callbackUrl(null);
@@ -257,7 +272,7 @@ final class GeideaGateway extends AbstractPaymentGateway
             agreement: $saved->agreement(),
         ));
 
-        return $session->id === null
+        return blank($session->id)
             ? $this->sessionFailure($session)
             : $this->chargeResult($this->outcome($this->client->send(
                 GeideaEndpoint::PayWithToken,
@@ -293,7 +308,7 @@ final class GeideaGateway extends AbstractPaymentGateway
             language: $this->language(null),
         ));
 
-        return $session->id === null
+        return blank($session->id)
             ? $this->sessionFailure($session)
             : $this->chargeResult($this->outcome($this->client->send(
                 GeideaEndpoint::ApplePay,
@@ -339,15 +354,26 @@ final class GeideaGateway extends AbstractPaymentGateway
      * Find the order under a merchant reference that took or holds money, to adopt a charge whose
      * response was lost instead of repeating it.
      *
-     * @throws GatewayRequestException When Geidea cannot be read: an unreadable answer is never proof that nothing was charged.
+     * Null means nothing under the reference settled, and a caller reads that as leave to charge again.
+     * So when the best order under the reference is still open or cannot be read, which may yet take
+     * money, this throws instead: it is not yet known whether the payer paid.
+     *
+     * @throws GatewayRequestException When Geidea cannot be read, or the best order under the reference is still open.
      */
     public function findSuccessfulTransactionByReference(string $reference): ?TransactionSnapshot
     {
         $snapshot = $this->searchTransaction($reference);
 
-        return $snapshot instanceof TransactionSnapshot && in_array($snapshot->status, [PaymentStatus::Authorized, PaymentStatus::Captured], true)
-            ? $snapshot
-            : null;
+        return match (true) {
+            ! $snapshot instanceof TransactionSnapshot => null,
+            in_array($snapshot->status, [PaymentStatus::Authorized, PaymentStatus::Captured], true) => $snapshot,
+            $snapshot->status === PaymentStatus::Pending => throw new GatewayRequestException(
+                status: 0,
+                responseBody: '',
+                message: 'find transaction: the order under this reference is still open, so it is not yet known whether it was paid.',
+            ),
+            default => null,
+        };
     }
 
     /**
@@ -370,7 +396,9 @@ final class GeideaGateway extends AbstractPaymentGateway
      * keyed with the API password (or the configured callback secret), and sends the signature in the
      * body. Headers are not used. A callback missing any signed field, or whose amount cannot be read
      * exactly, is unverified. The event's status is the callback's claim: confirm it with
-     * {@see getTransaction()} before releasing goods.
+     * {@see getTransaction()} before releasing goods. Only the order's `status` is signed, so a callback
+     * whose status is not "Success" is read as pending whatever its unsigned detail says, and the caller
+     * looks the order up.
      *
      * @param  array<string, string|array<int, string>>  $headers
      */
@@ -383,7 +411,7 @@ final class GeideaGateway extends AbstractPaymentGateway
             verified: $this->callbackIsSigned($payload, $order),
             eventType: Value::nullableString($payload['callbackType'] ?? null) ?? 'order',
             transactionId: $order?->orderId,
-            status: $order?->state()->toPaymentStatus(),
+            status: $order?->callbackState()->toPaymentStatus(),
             payload: GeideaOrder::withoutSensitive($payload),
         );
     }
@@ -459,7 +487,7 @@ final class GeideaGateway extends AbstractPaymentGateway
     private function lookupByReference(string $reference): GeideaLookup
     {
         $lookup = GeideaLookupReader::read(
-            $this->client->read(GeideaEndpoint::Order, '', ['merchantReferenceId' => $reference]),
+            $this->client->read(GeideaEndpoint::Order, '', ['MerchantReferenceId' => $reference]),
             $reference,
         );
 
@@ -490,7 +518,7 @@ final class GeideaGateway extends AbstractPaymentGateway
         $timestamp = Value::nullableString($payload['timeStamp'] ?? $payload['timestamp'] ?? data_get($payload, 'order.timeStamp'));
         $signature = Value::nullableString($payload['signature'] ?? null);
 
-        if (! $order instanceof GeideaOrder || $amount === null || $timestamp === null) {
+        if (! $order instanceof GeideaOrder || blank($amount) || blank($timestamp)) {
             return false;
         }
 
