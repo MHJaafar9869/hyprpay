@@ -452,7 +452,7 @@ on fulfilment. `void(...)`/`reverseAuthorization(...)` cancel before capture and
 returns funds after it. The default payment plan (`PAY_BY_INSTALMENTS`) is configurable via
 `gateway.gateways.tamara.extra.payment_type`. See the operation matrix note⁵ below for the flow.
 
-**Geidea** — open a hosted payment session; the browser starts the payment with the returned
+**Geidea**: open a hosted payment session; the browser starts the payment with the returned
 session id and the region's script:
 
 ```php
