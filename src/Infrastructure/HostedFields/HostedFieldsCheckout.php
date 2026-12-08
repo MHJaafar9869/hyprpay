@@ -884,7 +884,7 @@ final readonly class HostedFieldsCheckout
             throw HostedFieldsException::because(HostedFieldsError::PayerAuthFailed);
         }
 
-        if ($state !== self::PAYER_AUTH_CHALLENGE || $authenticationTransactionId === null) {
+        if ($state !== self::PAYER_AUTH_CHALLENGE || blank($authenticationTransactionId)) {
             throw HostedFieldsException::because(HostedFieldsError::PayerAuthRequired, 'Only a card with a 3-D Secure challenge in progress can be validated.');
         }
 
