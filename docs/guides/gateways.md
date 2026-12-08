@@ -452,29 +452,78 @@ on fulfilment. `void(...)`/`reverseAuthorization(...)` cancel before capture and
 returns funds after it. The default payment plan (`PAY_BY_INSTALMENTS`) is configurable via
 `gateway.gateways.tamara.extra.payment_type`. See the operation matrix note⁵ below for the flow.
 
+**Geidea** — open a hosted payment session; the browser starts the payment with the returned
+session id and the region's script:
+
+```php
+use Hyprpay\Payments\Application\PaymentGatewayFactory;
+use Hyprpay\Payments\Domain\Command\CheckoutSessionRequest;
+use Hyprpay\Payments\Domain\Enum\GatewayName;
+use Hyprpay\Payments\Domain\ValueObject\Money;
+
+final readonly class StartGeideaCheckout
+{
+    public function __construct(private PaymentGatewayFactory $gateways) {}
+
+    public function handle(): string
+    {
+        $session = $this->gateways
+            ->make(GatewayName::Geidea)
+            ->createCheckoutSession(new CheckoutSessionRequest(
+                money: Money::minor(12345, 'EGP'), // 123.45 EGP, exact minor units
+                orderReference: 'ORDER-1', // required: the merchant reference the order is looked up by
+                returnUrl: 'https://shop.test/geidea/return',
+            ));
+
+        return (string) $session->reference; // the session id the hosted page starts from
+    }
+}
+```
+
+Configure Geidea with `merchant_id` (your public key), `shared_secret` (your API password) and
+`extra.region`, one of `egypt`, `ksa` or `uae`, which picks the platform's host and hosted-page
+script (`GEIDEA_PUBLIC_KEY`, `GEIDEA_API_PASSWORD` and `GEIDEA_REGION` in the published config).
+`extra.callback_url` is where Geidea posts its signed callback, and `webhook_secret` is the secret
+callbacks are signed with when it differs from the API password. A missing or unknown region fails
+the call before anything is sent. Every payment needs an `orderReference`, and amounts are written
+as exact two-decimal major units, so a currency or amount that cannot be written without rounding is
+refused.
+
+`chargeCard()` is a Geidea-only method on `GeideaGateway`, for a card the merchant keys in
+(optionally as a mail or telephone order). It is not on `PaymentGatewayInterface`, and the factory
+returns a decorator when events or logging are on, so build `GeideaGateway` directly to call it.
+A charge made that way skips events and operation logging.
+
+A saved card is charged with `chargeStoredCredential()`, whose `paymentInstrumentId` packs the
+token and the agreement the card was saved under as `token|agreement`, or `token|agreement|TYPE`
+with `TYPE` `RECURRING` or `UNSCHEDULED` (unscheduled when the third part is absent).
+`GeideaSavedCard::reference()` writes the string. A card saved under a recurring agreement must be
+charged with `RECURRING`; a reference without a token or agreement, or with an unknown type, is
+refused before any request. See note⁶ below.
+
 ## Gateways & operations
 
 Every driver implements the same `PaymentGatewayInterface`. Operations a gateway does
 not support throw `UnsupportedOperationException`, so you can rely on the same surface
 everywhere.
 
-| Operation | CyberSource UC | Fawry | Paymob | PayLink | PayTabs | PayPal | Mastercard MPGS | Authorize.Net | Airwallex | Tamara |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `createCheckoutSession` | ✅ capture context / orchestrated (autoProcessing) | ✅ hosted / card / wallet / pay-at-Fawry / MyFawry / instalment | ✅ iframe flow | ✅ invoice link / iframe | ✅ hosted / invoice / paylink / managed | ✅ order → approval redirect | ✅ hosted checkout session | — | ✅ PaymentIntent (client-side confirm) | ✅ hosted BNPL redirect |
-| `charge` (transient token) | ✅ | — | — | — | ✅ Own Form (payment token) | ✅ complete approved order² | ✅ session (PAY / AUTHORIZE)³ | ✅ Accept.js opaque data | ✅ create + confirm (PaymentMethod id) | — |
-| `chargeWallet` (Apple Pay / Google Pay) | ✅ tokenizedCard / fluidData | — | — | — | — | — | ✅ merchant-decrypted (devicePayment) | — | — | — |
-| `confirmOrchestratedPayment` (verify result JWT) | ✅ RS256 (flx.jwk) | — | — | — | — | — | — | — | — | — |
-| `capture` | ✅ | ✅ (Auth/Capture) | ✅ | ✅ (settle) | ✅ | ✅ | ✅ | ✅ | ✅ (manual-capture intent) | ✅ (after `authorise`)⁵ |
-| `refund` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (simplified refund) |
-| `void` | ✅ | ✅ (cancel auth) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (cancel intent) | ✅ (cancel order) |
-| `reverseAuthorization` | ✅ | — | — | ✅ | ✅ (release) | ✅ (void of auth) | ✅ (void of auth) | — | ✅ (cancel intent) | ✅ (cancel order) |
-| `setupPayerAuth` (3-DS device data collection) | ✅ | — | — | — | — | — | — | — | — | — |
-| `enrollPayerAuth` / `validatePayerAuth` (3-DS) | ✅ | — | — | — | — | — | ✅ | — | — | — |
-| `vaultInstrument` / `chargeStoredCredential` | ✅ (TMS, MIT/CIT) | — | — | ✅ vault + charge + revoke⁴ | ✅ token (MIT/CIT)¹ | ✅ vault (MIT/CIT) | ✅ token (MIT/CIT) | ✅ CIM (opaque/card, MIT/CIT) | ✅ PaymentConsent (vault + charge) | — |
-| `requestDccRate` (Dynamic Currency Conversion) | ✅ | — | — | — | — | — | ✅ payment-options inquiry | — | — | — |
-| `getTransaction` / `searchTransaction` | ✅ | ✅ | ✅ | ✅ | ✅ query | ✅ order lookup | ✅ order lookup | ✅ transaction details | ✅ intent lookup | ✅ order / reference lookup |
-| `listTransactions` / `listTransactionsByReference` / `findSuccessfulTransactionByReference` (reconcile) | ✅ TSS | — | — | — | — | ✅ Reporting (≈31-day window, invoice match) | ✅ order transaction history | — | ✅ by `merchant_order_id` | ✅ find only |
-| `verifyWebhook` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ API | ✅ notification secret | ✅ HMAC-SHA512 | ✅ HMAC-SHA256 | ✅ shared auth header |
+| Operation | CyberSource UC | Fawry | Paymob | PayLink | PayTabs | PayPal | Mastercard MPGS | Authorize.Net | Airwallex | Tamara | Geidea |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `createCheckoutSession` | ✅ capture context / orchestrated (autoProcessing) | ✅ hosted / card / wallet / pay-at-Fawry / MyFawry / instalment | ✅ iframe flow | ✅ invoice link / iframe | ✅ hosted / invoice / paylink / managed | ✅ order → approval redirect | ✅ hosted checkout session | — | ✅ PaymentIntent (client-side confirm) | ✅ hosted BNPL redirect | ✅ hosted payment session |
+| `charge` (transient token) | ✅ | — | — | — | ✅ Own Form (payment token) | ✅ complete approved order² | ✅ session (PAY / AUTHORIZE)³ | ✅ Accept.js opaque data | ✅ create + confirm (PaymentMethod id) | — | — |
+| `chargeWallet` (Apple Pay / Google Pay) | ✅ tokenizedCard / fluidData | — | — | — | — | — | ✅ merchant-decrypted (devicePayment) | — | — | — | ✅ Apple Pay (merchant-decrypted) |
+| `confirmOrchestratedPayment` (verify result JWT) | ✅ RS256 (flx.jwk) | — | — | — | — | — | — | — | — | — | — |
+| `capture` | ✅ | ✅ (Auth/Capture) | ✅ | ✅ (settle) | ✅ | ✅ | ✅ | ✅ | ✅ (manual-capture intent) | ✅ (after `authorise`)⁵ | ✅ (pre-authorisation, KSA)⁶ |
+| `refund` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (simplified refund) | ✅ |
+| `void` | ✅ | ✅ (cancel auth) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (cancel intent) | ✅ (cancel order) | ✅ |
+| `reverseAuthorization` | ✅ | — | — | ✅ | ✅ (release) | ✅ (void of auth) | ✅ (void of auth) | — | ✅ (cancel intent) | ✅ (cancel order) | — |
+| `setupPayerAuth` (3-DS device data collection) | ✅ | — | — | — | — | — | — | — | — | — | — |
+| `enrollPayerAuth` / `validatePayerAuth` (3-DS) | ✅ | — | — | — | — | — | ✅ | — | — | — | — |
+| `vaultInstrument` / `chargeStoredCredential` | ✅ (TMS, MIT/CIT) | — | — | ✅ vault + charge + revoke⁴ | ✅ token (MIT/CIT)¹ | ✅ vault (MIT/CIT) | ✅ token (MIT/CIT) | ✅ CIM (opaque/card, MIT/CIT) | ✅ PaymentConsent (vault + charge) | — | ✅ charge only (card saved at checkout)⁶ |
+| `requestDccRate` (Dynamic Currency Conversion) | ✅ | — | — | — | — | — | ✅ payment-options inquiry | — | — | — | — |
+| `getTransaction` / `searchTransaction` | ✅ | ✅ | ✅ | ✅ | ✅ query | ✅ order lookup | ✅ order lookup | ✅ transaction details | ✅ intent lookup | ✅ order / reference lookup | ✅ order id / reference lookup |
+| `listTransactions` / `listTransactionsByReference` / `findSuccessfulTransactionByReference` (reconcile) | ✅ TSS | — | — | — | — | ✅ Reporting (≈31-day window, invoice match) | ✅ order transaction history | — | ✅ by `merchant_order_id` | ✅ find only | ✅ by reference + find |
+| `verifyWebhook` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ API | ✅ notification secret | ✅ HMAC-SHA512 | ✅ HMAC-SHA256 | ✅ shared auth header | ✅ HMAC-SHA256 signed callback |
 
 Provider-specific inputs (e.g. Fawry payment method, Paymob integration/iframe ids,
 card or wallet details) are passed through `CheckoutSessionRequest::$options` and the
@@ -1134,6 +1183,17 @@ against the order id (`orderReference`) and transaction id (`idempotencyKey`) in
 vault (returning a reusable token), `chargeStoredCredential` charges that token as an MIT/CIT
 transaction — reusing the cardholder and billing captured at tokenize time, so no billing is
 resent — and `deleteToken` revokes it.
+
+⁶ **Geidea** opens a payment session first for every charge, then pays in it. A card is saved by
+asking the hosted checkout for one (`createToken`), and the token and agreement it returns are
+charged later with `chargeStoredCredential` (references as `token|agreement[|TYPE]`). `capture`
+needs a pre-authorised order, which exists on the Saudi platform only and which Geidea enables per
+merchant; capture and void answer a success with an empty object. An order's status is read
+conservatively: an unreadable answer is pending, never a success. Only the order `status` of a
+callback is signed, so `verifyWebhook` reports a callback whose status is not "Success" as pending,
+and you should confirm any callback with `getTransaction()` before releasing goods.
+`findSuccessfulTransactionByReference` returns null only when nothing under the reference settled,
+and throws while an order under it is still open.
 
 ⁵ **Tamara** is a redirect "buy now, pay later" flow with no immediate `charge`.
 `createCheckoutSession` returns the hosted checkout URL; after the customer approves,
