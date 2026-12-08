@@ -1,0 +1,128 @@
+<?php
+
+declare(strict_types=1);
+
+use Hyprpay\Payments\Domain\Command\ChargeRequest;
+use Hyprpay\Payments\Domain\Command\PayerAuthEnrollRequest;
+use Hyprpay\Payments\Domain\Command\ValidatePayerAuthRequest;
+use Hyprpay\Payments\Domain\Exception\PaymentVerificationException;
+use Hyprpay\Payments\Domain\Result\PayerAuthResult;
+use Hyprpay\Payments\Domain\Result\PaymentResult;
+use Hyprpay\Payments\Domain\ValueObject\Money;
+use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\CybersourceUnifiedCheckoutGateway;
+use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
+
+/**
+ * A frictionless, fully authenticated CyberSource enrolment answer, with the challenge
+ * plumbing a payment must not carry beside the outcome fields it must.
+ *
+ * @return array<string, mixed>
+ */
+function proofEnrollmentAnswer(): array
+{
+    return [
+        'status' => 'AUTHENTICATION_SUCCESSFUL',
+        'consumerAuthenticationInformation' => [
+            'cavv' => 'server-cavv',
+            'eci' => '05',
+            'eciRaw' => '05',
+            'xid' => 'server-xid',
+            'paresStatus' => 'Y',
+            'veresEnrolled' => 'Y',
+            'specificationVersion' => '2.2.0',
+            'directoryServerTransactionId' => 'ds-1',
+            'authenticationTransactionId' => 'auth-1',
+            'accessToken' => 'acs-access-token',
+            'acsUrl' => 'https://acs.test',
+        ],
+    ];
+}
+
+/**
+ * Enrol the given token against a fake gateway and return the gateway, its fake HTTP client
+ * and the result CyberSource gave.
+ *
+ * @return array{CybersourceUnifiedCheckoutGateway, FakeHttpClient, PayerAuthResult}
+ */
+function proofEnrolledFor(string $transientToken): array
+{
+    $http = (new FakeHttpClient)->queueJson(proofEnrollmentAnswer(), 201);
+    $gateway = new CybersourceUnifiedCheckoutGateway(testCredentials(), $http);
+
+    $result = $gateway->enrollPayerAuth(new PayerAuthEnrollRequest(transientToken: $transientToken, money: Money::minor(2599, 'USD')));
+
+    return [$gateway, $http, $result];
+}
+
+it('records the fingerprint of the token a 3-D Secure result was obtained for', function (): void {
+    [, , $result] = proofEnrolledFor('token-a');
+
+    expect($result->transientTokenFingerprint)->toBe(hash('sha256', 'token-a'))
+        ->and($result->isFor('token-a'))->toBeTrue()
+        ->and($result->isFor('token-b'))->toBeFalse();
+});
+
+it('refuses a charge whose token is not the one the 3-D Secure result was obtained for, before any call', function (): void {
+    [$gateway, $http, $result] = proofEnrolledFor('token-a');
+
+    expect(fn (): PaymentResult => $gateway->charge(new ChargeRequest(
+        transientToken: 'token-b',
+        money: Money::minor(2599, 'USD'),
+        payerAuthResult: $result,
+    )))->toThrow(PaymentVerificationException::class);
+
+    expect($http->requestCount())->toBe(1);
+});
+
+it('builds the charge proof only from the server result, never from the raw array', function (): void {
+    [$gateway, $http, $result] = proofEnrolledFor('token-a');
+    $http->queueJson(['id' => 'pay_1', 'status' => 'AUTHORIZED'], 201);
+
+    $gateway->charge(new ChargeRequest(
+        transientToken: 'token-a',
+        money: Money::minor(2599, 'USD'),
+        consumerAuthentication: ['cavv' => 'browser-cavv', 'eciRaw' => '05', 'paresStatus' => 'Y'],
+        payerAuthResult: $result,
+    ));
+
+    $body = json_decode((string) $http->lastRequest()?->body, true);
+
+    expect($body['consumerAuthenticationInformation'])->toBe([
+        'cavv' => 'server-cavv',
+        'eciRaw' => '05',
+        'xid' => 'server-xid',
+        'paresStatus' => 'Y',
+        'veresEnrolled' => 'Y',
+        'authenticationTransactionId' => 'auth-1',
+        'directoryServerTransactionId' => 'ds-1',
+        'paSpecificationVersion' => '2.2.0',
+    ]);
+});
+
+it('refuses a result validated without the token as proof for any charge', function (): void {
+    $http = (new FakeHttpClient)->queueJson(proofEnrollmentAnswer(), 201);
+    $gateway = new CybersourceUnifiedCheckoutGateway(testCredentials(), $http);
+
+    $result = $gateway->validatePayerAuth(new ValidatePayerAuthRequest(authenticationTransactionId: 'auth-1', money: Money::minor(2599, 'USD')));
+
+    expect($result->transientTokenFingerprint)->toBeNull()
+        ->and(fn (): PaymentResult => $gateway->charge(new ChargeRequest(
+            transientToken: 'token-a',
+            money: Money::minor(2599, 'USD'),
+            payerAuthResult: $result,
+        )))->toThrow(PaymentVerificationException::class);
+});
+
+it('still forwards the raw consumer-authentication array when no result is given', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'pay_1', 'status' => 'AUTHORIZED'], 201);
+
+    (new CybersourceUnifiedCheckoutGateway(testCredentials(), $http))->charge(new ChargeRequest(
+        transientToken: 'token-a',
+        money: Money::minor(2599, 'USD'),
+        consumerAuthentication: ['cavv' => 'caller-cavv', 'eciRaw' => '05'],
+    ));
+
+    $body = json_decode((string) $http->lastRequest()?->body, true);
+
+    expect($body['consumerAuthenticationInformation'])->toBe(['cavv' => 'caller-cavv', 'eciRaw' => '05']);
+});

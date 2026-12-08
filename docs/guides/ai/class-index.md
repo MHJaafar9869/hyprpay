@@ -245,6 +245,7 @@ Every class, interface, enum, and trait in `hyprpay/payments`, grouped by namesp
 - **`AccountValidationPayload`** _class_ — Builds the Visa Bank Account Validation Service (BAVS) request body.
 - **`BinLookupPayload`** _class_ — Builds the CyberSource BIN Lookup request body.
 - **`CaptureContextPayload`** _class_ — Builds the CyberSource Unified Checkout capture-context request body.
+- **`ConsumerAuthentication`** _class_ — Builds a payment's consumerAuthenticationInformation block from a 3-D Secure result.
 - **`CapturePayload`** _class_ — Builds the CyberSource capture request body.
 - **`ClientReference`** _class_ — Derives the CyberSource clientReferenceInformation.code correlation value.
 - **`CreditPayload`** _class_ — Builds the CyberSource standalone-credit request body.

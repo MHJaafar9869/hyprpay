@@ -85,9 +85,12 @@ No public methods.
 | `$authenticationTransactionId` | `?string` | `null` | Identifier used to validate the authentication after a challenge |
 | `$consumerAuthenticationInformation` | `array<string,mixed>` | `[]` | Normalised 3DS cryptogram fields |
 | `$raw` | `array<string,mixed>` | `[]` | Raw gateway response payload |
+| `$transientTokenFingerprint` | `?string` | `null` | SHA-256 of the transient token the result was obtained for; `null` when none was sent (a validate call without the token) |
 
-Public method:
+Public methods:
 - `requiresChallenge(): bool` — true when a step-up URL is present (payer must complete the challenge before the charge can proceed).
+- `isFor(string $transientToken): bool` — true when the result was obtained for this token (constant-time fingerprint compare); a result with no fingerprint matches nothing.
+- `static fingerprint(string $transientToken): string` — the SHA-256 hex digest of the whole token, as recorded on the result.
 
 ## DccQuote
 `Hyprpay\Payments\Domain\Result\DccQuote` — a Dynamic Currency Conversion rate quote from the gateway's rate-inquiry. Pass back into a `ChargeRequest` (with `money` = `$convertedAmount`) so the same rate id is echoed on auth/capture/refund.

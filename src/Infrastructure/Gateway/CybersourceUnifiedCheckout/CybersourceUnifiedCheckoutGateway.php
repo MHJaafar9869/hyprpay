@@ -62,6 +62,7 @@ use Hyprpay\Payments\Domain\Enum\WebhookSecurityType;
 use Hyprpay\Payments\Domain\Enum\WebhookStatus;
 use Hyprpay\Payments\Domain\Event\PayerAuthenticationEciRejected;
 use Hyprpay\Payments\Domain\Exception\GatewayRequestException;
+use Hyprpay\Payments\Domain\Exception\PaymentVerificationException;
 use Hyprpay\Payments\Domain\Result\AccountUpdaterBatch;
 use Hyprpay\Payments\Domain\Result\BankAccountValidationResult;
 use Hyprpay\Payments\Domain\Result\BinLookupResult;
@@ -298,15 +299,41 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      *
      * A charge whose outcome CyberSource did not give comes back pending with
      * `outcomeUnknown` set rather than failed (see {@see settle()}).
+     *
+     * A charge offering a {@see PayerAuthResult} as its 3-D Secure proof is refused before any
+     * HTTP call unless the result was obtained for the charge's own transient token
+     * (see {@see assertPayerAuthResultIsForToken()}).
+     *
+     * @throws PaymentVerificationException When the 3-D Secure result was obtained for another token.
      */
     public function charge(ChargeRequest $request): PaymentResult
     {
+        $this->assertPayerAuthResultIsForToken($request);
+
         return $this->settle(fn (): array => $this->client->post(
             CybersourceEndpoint::Payments->path(),
             PaymentPayload::build($request),
             'charge',
             $request->idempotencyKey ?? $request->orderReference,
         ), 'charge');
+    }
+
+    /**
+     * Refuses a charge whose 3-D Secure result was not obtained for its transient token.
+     *
+     * The result names the token it was obtained for by fingerprint. Without this check a pass
+     * earned by one card, or by a copy of the token with edited claims (CyberSource reads only its
+     * `jti` at enrolment), could be presented as the proof for a charge on another card. A result
+     * that records no token (a validation sent without one) matches nothing and is refused too.
+     * A charge with no result, using the raw `consumerAuthentication` array, is not checked.
+     *
+     * @throws PaymentVerificationException When the result was not obtained for the charge's token.
+     */
+    private function assertPayerAuthResultIsForToken(ChargeRequest $request): void
+    {
+        if ($request->payerAuthResult instanceof PayerAuthResult && ! $request->payerAuthResult->isFor($request->transientToken)) {
+            throw PaymentVerificationException::payerAuthTokenMismatch();
+        }
     }
 
     /**
@@ -610,12 +637,15 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             CybersourceEndpoint::Authentications->path(),
             PayerAuthEnrollPayload::build($request),
             'enroll payer auth',
-        ));
+        ), $request->transientToken);
     }
 
     /**
      * Completes 3-D Secure by validating the authentication results after the
      * challenge/step-up, returning the mapped PayerAuthResult.
+     *
+     * Send the transient token here too when the result is to be the proof for a charge: a result
+     * validated without it records no token, and {@see charge()} refuses it.
      */
     public function validatePayerAuth(ValidatePayerAuthRequest $request): PayerAuthResult
     {
@@ -627,7 +657,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             CybersourceEndpoint::AuthenticationResults->path(),
             PayerAuthValidatePayload::build($request, $jti),
             'validate payer auth',
-        ));
+        ), $request->transientToken);
     }
 
     /**
@@ -2567,9 +2597,13 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
      * is not fully authenticated ({@see enforceAuthenticatedEci()}) so an attempted or
      * not-authenticated 3DS result never carries a spurious liability shift into the charge.
      *
+     * The result records the fingerprint of the transient token it was obtained for, so it can
+     * later stand as the 3-D Secure proof for a charge on that token alone.
+     *
      * @param  array<string, mixed>  $response  Decoded CyberSource authentication response.
+     * @param  string|null  $transientToken  The transient token the authentication was requested with, when one was sent.
      */
-    private function toPayerAuthResult(array $response): PayerAuthResult
+    private function toPayerAuthResult(array $response, ?string $transientToken): PayerAuthResult
     {
         $consumerAuth = Value::array($response['consumerAuthenticationInformation'] ?? null);
 
@@ -2587,6 +2621,7 @@ final class CybersourceUnifiedCheckoutGateway extends AbstractPaymentGateway
             authenticationTransactionId: Value::nullableString($consumerAuth['authenticationTransactionId'] ?? null),
             consumerAuthenticationInformation: $consumerAuth,
             raw: $response,
+            transientTokenFingerprint: filled($transientToken) ? PayerAuthResult::fingerprint($transientToken) : null,
         );
     }
 
