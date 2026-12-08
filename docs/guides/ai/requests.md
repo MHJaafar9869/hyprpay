@@ -419,7 +419,7 @@ The poll/report operations take no DTO — `getAccountUpdaterBatchStatus(string 
 | `$additionalAmount` | `Money` | — | Amount to **add** — not the new total |
 | `$reason` | `?string` | `null` | Why the amount increased, for the processor's records |
 | `$orderReference` | `?string` | `null` | Merchant order/reference number |
-| `$idempotencyKey` | `?string` | `null` | So a retried increment is not applied twice |
+| `$idempotencyKey` | `?string` | `null` | So a retried increment is not applied twice. One per increment; no default, so without it the increment is sent once |
 
 ### CreditRequest
 `Hyprpay\Payments\Domain\Command\CreditRequest` — pushes money to a card with **no original transaction behind it** (`POST /pts/v2/credits`). Distinct from `RefundRequest`, which returns part of a specific captured payment and is bounded by it. A credit is bounded by nothing — no amount cap, no sale to tie it to — which is why processors watch them and why it belongs behind payout-grade authorisation.
@@ -442,7 +442,7 @@ The poll/report operations take no DTO — `getAccountUpdaterBatchStatus(string 
 |---|---|---|---|
 | `$merchantTransactionId` | `string` | — | The id sent as `clientReferenceInformation.transactionId` on the original request |
 | `$orderReference` | `?string` | `null` | Merchant order/reference number |
-| `$idempotencyKey` | `?string` | `null` | So a retried void is not applied twice |
+| `$idempotencyKey` | `?string` | `null` | So a retried void is not applied twice. Defaults to `timeout-void:` or `timeout-reversal:` followed by the merchant transaction id |
 
 **It only works if that id was sent in the first place.** `ChargeRequest`, `CaptureRequest`, `RefundRequest`, and `CreditRequest` all gained a `$merchantTransactionId` for this; it cannot be supplied retrospectively.
 
