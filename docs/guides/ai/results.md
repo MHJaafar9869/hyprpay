@@ -89,8 +89,8 @@ No public methods.
 
 Public methods:
 - `requiresChallenge(): bool` — true when a step-up URL is present (payer must complete the challenge before the charge can proceed).
-- `isFor(string $transientToken): bool` — true when the result was obtained for this token (constant-time fingerprint compare); a result with no fingerprint matches nothing.
-- `static fingerprint(string $transientToken): string` — the SHA-256 hex digest of the whole token, as recorded on the result.
+- `isFor(string $transientToken): bool`: true when the result was obtained for this token (constant-time fingerprint compare); a result with no fingerprint matches nothing.
+- `static fingerprint(string $transientToken): string`: the SHA-256 hex digest of the whole token, as recorded on the result.
 
 ## DccQuote
 `Hyprpay\Payments\Domain\Result\DccQuote` — a Dynamic Currency Conversion rate quote from the gateway's rate-inquiry. Pass back into a `ChargeRequest` (with `money` = `$convertedAmount`) so the same rate id is echoed on auth/capture/refund.
