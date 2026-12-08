@@ -150,13 +150,16 @@ final readonly class DashboardData
     /**
      * Aggregate recorded activity into headline stats.
      *
+     * A record counts as successful by {@see PaymentActivityRecord::isSuccessful()}, so a call
+     * whose outcome is unknown is not counted.
+     *
      * @param  list<PaymentActivityRecord>  $records
      * @return array{total: int, successful: int, successRate: int, byStatus: list<array{label: string, count: int}>, byGateway: list<array{label: string, count: int}>}
      */
     private function stats(array $records): array
     {
         $total = count($records);
-        $successful = count(array_filter($records, static fn (PaymentActivityRecord $r): bool => $r->status?->isSuccessful() === true));
+        $successful = count(array_filter($records, static fn (PaymentActivityRecord $r): bool => $r->isSuccessful()));
 
         return [
             'total' => $total,
@@ -253,7 +256,7 @@ final readonly class DashboardData
         }
 
         $latest = $records[count($records) - 1];
-        $successful = count(array_filter($records, static fn (PaymentActivityRecord $r): bool => $r->status?->isSuccessful() === true));
+        $successful = count(array_filter($records, static fn (PaymentActivityRecord $r): bool => $r->isSuccessful()));
 
         return [
             'gateway' => $latest->gateway->label(),

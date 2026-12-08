@@ -226,3 +226,38 @@ it('prunes nothing when everything is inside the window', function (): void {
     expect($prune->prune(new DateTimeImmutable('2000-01-01T00:00:00+00:00')))->toBe(0)
         ->and($read->recent(10))->toHaveCount(1);
 });
+
+/**
+ * A charge on the given order whose outcome the gateway did not give: Pending, but not successful.
+ */
+function dbUnknownOutcomeRecord(string $transactionId, string $orderReference): PaymentActivityRecord
+{
+    return PaymentActivityRecord::make('PaymentCharged', GatewayName::CybersourceUnifiedCheckout, PaymentStatus::Pending, false, $orderReference, $transactionId, null, null, '2026-08-24T00:00:00+00:00');
+}
+
+it('records no payment and leaves the order unpaid when the outcome is unknown', function (): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbUnknownOutcomeRecord('t1', 'ORD-U'));
+
+    $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-U')->first();
+
+    expect($connection->table('hyprpay_payments')->count())->toBe(0)
+        ->and($invoice?->paid_status)->toBe('unpaid')
+        ->and($invoice?->status)->toBe('pending');
+});
+
+it('settles an order whose outcome was unknown by the definite result that follows', function (PaymentStatus $definite, string $paidStatus, int $payments): void {
+    [$write, , $connection] = databaseActivityStore();
+    $write->record(dbUnknownOutcomeRecord('t1', 'ORD-U'));
+    $write->record(PaymentActivityRecord::make('PaymentCharged', GatewayName::CybersourceUnifiedCheckout, $definite, $definite->isSuccessful(), 'ORD-U', 't1', null, null, '2026-08-24T00:01:00+00:00'));
+
+    $invoice = $connection->table('hyprpay_invoices')->where('invoice_number', 'ORD-U')->first();
+
+    expect($invoice?->paid_status)->toBe($paidStatus)
+        ->and($invoice?->status)->toBe($definite->value)
+        ->and((int) $invoice?->attempts_count)->toBe(2)
+        ->and($connection->table('hyprpay_payments')->count())->toBe($payments);
+})->with([
+    'an authorization' => [PaymentStatus::Authorized, 'paid', 1],
+    'a decline' => [PaymentStatus::Declined, 'unpaid', 0],
+]);
