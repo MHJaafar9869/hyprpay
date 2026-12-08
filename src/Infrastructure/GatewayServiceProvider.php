@@ -100,7 +100,7 @@ final class GatewayServiceProvider extends ServiceProvider
 
             $transport = new LaravelHttpClient(
                 $app->make(HttpFactory::class),
-                Value::int($config->get('gateway.http.timeout'), 30),
+                self::httpTimeoutSeconds($config),
             );
 
             if (Value::bool($config->get('gateway.http.rate_limit'))) {
@@ -121,8 +121,8 @@ final class GatewayServiceProvider extends ServiceProvider
 
             return new RetryingHttpClient(
                 $transport,
-                Value::int($config->get('gateway.http.retries'), 2) + 1,
-                Value::int($config->get('gateway.http.retry_base_delay_ms'), 200),
+                self::httpAttempts($config),
+                self::httpRetryBaseDelayMs($config),
                 retryableExceptions: [ConnectionException::class],
             );
         });
@@ -260,19 +260,48 @@ final class GatewayServiceProvider extends ServiceProvider
     /**
      * How long a hosted fields charge may hold its pay lock, from the HTTP transport settings.
      *
-     * The transport makes up to `retries + 1` attempts of up to `timeout` seconds each, and backs
-     * off `retry_base_delay_ms` doubled after each failed attempt (see {@see RetryingHttpClient}).
-     * The lock covers all of that plus a margin for the work around the call (the cache writes
-     * and the event listeners), so it cannot expire while a charge is still waiting on the gateway.
+     * Read from the same settings the {@see RetryingHttpClient} is built with
+     * ({@see httpTimeoutSeconds()}, {@see httpAttempts()}, {@see httpRetryBaseDelayMs()}). That
+     * client makes up to that many attempts of up to the timeout each, and sleeps
+     * `baseDelayMs * 2^(n-1)` after failed attempt n whenever another attempt follows, so the
+     * attempts - 1 sleeps add up to `baseDelayMs * (2^(attempts-1) - 1)`. The lock covers all of
+     * that plus a margin for the work around the call (the cache writes and the event listeners),
+     * so it cannot expire while a charge is still waiting on the gateway.
      */
     private static function hostedFieldsLockSeconds(ConfigRepository $config): int
     {
-        $attempts = max(0, Value::int($config->get('gateway.http.retries'), 2)) + 1;
-        $backoffMs = Value::int($config->get('gateway.http.retry_base_delay_ms'), 200) * ((2 ** ($attempts - 1)) - 1);
+        $attempts = self::httpAttempts($config);
+        $backoffMs = self::httpRetryBaseDelayMs($config) * ((2 ** ($attempts - 1)) - 1);
 
-        return Value::int($config->get('gateway.http.timeout'), 30) * $attempts
+        return self::httpTimeoutSeconds($config) * $attempts
             + (int) ceil($backoffMs / 1000)
             + self::HOSTED_FIELDS_LOCK_MARGIN_SECONDS;
+    }
+
+    /**
+     * Seconds the HTTP transport waits for one attempt (`gateway.http.timeout`, 30 by default).
+     */
+    private static function httpTimeoutSeconds(ConfigRepository $config): int
+    {
+        return Value::int($config->get('gateway.http.timeout'), 30);
+    }
+
+    /**
+     * Attempts the HTTP transport makes at most: the first one and `gateway.http.retries` retries (2 by default).
+     *
+     * A negative retry count makes one attempt, as no retries would.
+     */
+    private static function httpAttempts(ConfigRepository $config): int
+    {
+        return max(0, Value::int($config->get('gateway.http.retries'), 2)) + 1;
+    }
+
+    /**
+     * Milliseconds the HTTP transport backs off before its first retry (`gateway.http.retry_base_delay_ms`, 200 by default), doubled before each later one.
+     */
+    private static function httpRetryBaseDelayMs(ConfigRepository $config): int
+    {
+        return Value::int($config->get('gateway.http.retry_base_delay_ms'), 200);
     }
 
     /**

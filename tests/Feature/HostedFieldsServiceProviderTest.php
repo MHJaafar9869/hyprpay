@@ -7,6 +7,7 @@ use Hyprpay\Payments\Domain\Contract\EventDispatcher;
 use Hyprpay\Payments\Domain\Enum\HostedFieldsError;
 use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
 use Hyprpay\Payments\Domain\Event\PaymentEvent;
+use Hyprpay\Payments\Domain\Http\HttpRequest;
 use Hyprpay\Payments\Domain\Result\PayerAuthResult;
 use Hyprpay\Payments\Infrastructure\Events\RecordingEventDispatcher;
 use Hyprpay\Payments\Infrastructure\GatewayServiceProvider;
@@ -15,6 +16,7 @@ use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
 use Hyprpay\Payments\Infrastructure\Http\Controllers\HostedFieldsController;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\Middleware\AuthenticateHostedFieldsSession;
+use Hyprpay\Payments\Infrastructure\Http\RetryingHttpClient;
 use Hyprpay\Payments\Tests\Support\ArrayConfig;
 use Hyprpay\Payments\Tests\Support\MemoryLogger;
 use Illuminate\Cache\ArrayStore;
@@ -217,17 +219,32 @@ it('keeps hosted fields state in the configured cache store', function (?string 
     'the default store' => null,
 ]);
 
-it('holds the pay lock for as long as the transport can take on a charge', function (array $http, int $expected): void {
+it('holds the pay lock for every attempt the retry client makes and every backoff it sleeps, plus a margin', function (array $http, int $timeout, int $attempts, int $baseDelayMs, int $expected): void {
     [$app, $client, , , $store] = hostedFieldsProviderContainer(['app' => ['key' => 'base64:app-key'], 'gateway' => ['http' => $http]]);
     $client->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+    $unavailable = new FakeHttpClient;
+    $sleptMicroseconds = 0;
+
+    foreach (range(1, $attempts) as $ignored) {
+        $unavailable->queueBody('', 503);
+    }
+
+    $retrying = new RetryingHttpClient($unavailable, $attempts, $baseDelayMs, sleeper: static function (int $microseconds) use (&$sleptMicroseconds): void {
+        $sleptMicroseconds += $microseconds;
+    });
+    $retrying->send(new HttpRequest('POST', 'https://apitest.cybersource.com/pts/v2/payments'));
 
     $app->make(HostedFieldsCheckout::class)->pay(hostedFieldsSession(['requirePayerAuth' => false]), fakeJwt(['jti' => 'card-1']));
 
-    expect($store->lockSeconds)->toBe([$expected]);
+    expect($unavailable->requestCount())->toBe($attempts)
+        ->and($timeout * $attempts + (int) ceil($sleptMicroseconds / 1_000_000) + 30)->toBe($expected)
+        ->and($store->lockSeconds)->toBe([$expected]);
 })->with([
-    'three 10 second attempts with 0.6 seconds of backoff' => [['timeout' => 10, 'retries' => 2, 'retry_base_delay_ms' => 200], 61],
-    'the transport defaults' => [[], 121],
-    'no retries' => [['timeout' => 20, 'retries' => 0, 'retry_base_delay_ms' => 200], 50],
+    'three 10 second attempts with 0.6 seconds of backoff' => [['timeout' => 10, 'retries' => 2, 'retry_base_delay_ms' => 200], 10, 3, 200, 61],
+    'five 5 second attempts with 22.5 seconds of backoff' => [['timeout' => 5, 'retries' => 4, 'retry_base_delay_ms' => 1500], 5, 5, 1500, 78],
+    'the transport defaults' => [[], 30, 3, 200, 121],
+    'no retries' => [['timeout' => 20, 'retries' => 0, 'retry_base_delay_ms' => 200], 20, 1, 200, 50],
+    'a negative retry count' => [['timeout' => 20, 'retries' => -1, 'retry_base_delay_ms' => 200], 20, 1, 200, 50],
 ]);
 
 it('limits enrollments per session to the configured number', function (): void {
