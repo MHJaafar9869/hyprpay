@@ -11,41 +11,70 @@ use Hyprpay\Payments\Domain\Result\PaymentActivityRecord;
 use Hyprpay\Payments\Infrastructure\Support\Value;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\ConnectionResolverInterface;
-use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Carbon;
 use Throwable;
 
 /**
  * Record action that persists durable, normalized payment history to the database store.
  *
- * Folds the record into its `invoices` row (the order, keyed by gateway + order reference —
- * current state, attempt count, paid status), appends it to the `payment_attempts` ledger
- * (the feed the dashboard reads), records a `payments` row for each outcome that took the payer's
- * money, and captures webhook events in `webhooks`. Only PII-safe fields are written — never a card
- * number. The one exception is `payment_attempts.api_responses`, which holds the operation's
- * redacted gateway HTTP calls when API-response recording is switched on, and stays null otherwise.
+ * Each record is written in one transaction to four tables, each with one job. Only PII-safe
+ * fields are written, never a card number. The one exception is `payment_attempts.api_responses`,
+ * which holds the operation's redacted gateway HTTP calls when API-response recording is switched
+ * on, and stays null otherwise.
  *
- * An outcome took money, and so records a payment and marks its order paid, only when
- * {@see PaymentActivityRecord::isPaid()} says so: it succeeded as Authorized or Captured. A Pending
- * record never does, whether it is a 3-D Secure leg, a redirect charge waiting on the payer, a
- * verified webhook reporting a payment that has not completed, or a call whose outcome the gateway
- * did not give. Its order stays unpaid, with its status Pending, until a later result for the same
- * order reference takes the money. A refund, void or reversal records no payment either, and
- * leaves the paid status as it found it. Once paid, an order stays paid.
+ * - `payment_attempts` is the activity log the dashboard reads: one row for every record, whatever
+ *   it reports.
+ * - `payments` is the money ledger: one row per authorization or sale, keyed by gateway and the
+ *   gateway's transaction id for that authorization or sale ({@see postToLedger()}).
+ * - `invoices` is the order, keyed by gateway and order reference: its latest status, its amount,
+ *   whether it was paid, and how many records it has.
+ * - `webhooks` holds each received webhook.
  *
- * A capture of a hold the store already recorded as a payment records no second payment
- * ({@see capturesRecordedAuthorization()}). The authorization's row already counts that money, and
- * a capture, partial or full, takes it from the hold rather than adding to it. So an authorization
- * of 100 captured as 60 and then 40 leaves one payment of 100. The capture moves its order to
- * Captured but keeps the amount the authorization set. A capture with no recorded authorization
- * behind it (one authorized on a hosted checkout page, say) still records its own payment and marks
- * its order paid.
+ * The ledger changes only when money is taken or released:
+ *
+ * - A charge, stored-credential charge or wallet charge that took the payer's money
+ *   ({@see PaymentActivityRecord::isPaid()}) writes its row under its own transaction id, with its
+ *   status and amount. A row that has already moved past Authorized (captured, voided or reversed)
+ *   keeps what it has, so a charge recorded after its capture does not undo the capture.
+ * - A capture that took the money moves the row of the authorization it captures (the record's
+ *   `reference`) to Captured, with the total captured so far as its amount. The first capture
+ *   replaces the authorized amount and each later one adds to it, so a hold of 100 captured as 60
+ *   and then 40 reads Captured 100, a hold of 100 captured once for 60 reads Captured 60, and a hold
+ *   of 100 incremented and captured for 150 reads Captured 150. A capture of an authorization the
+ *   ledger has no row for (one authorized on a hosted page, say) opens that row.
+ * - A void or reversal that succeeded sets the row of the transaction it releases to Voided or
+ *   Reversed and leaves its amount. It opens no row.
+ * - A refund never changes the ledger; it is in `payment_attempts`. Nor does a webhook, which only
+ *   reports a payment the charge or capture records, nor a record that is pending or whose outcome
+ *   the gateway did not give.
+ *
+ * Rows are matched on the transaction id alone, never on the order, so a voided hold and a later
+ * authorization on the same order stay two rows. The same event recorded again leaves the ledger as
+ * it was: every write sets a value rather than adding one, except a capture's, and a capture already
+ * in `payment_attempts` with the same transaction id, authorization, status and amount adds nothing
+ * ({@see repeatsRecordedCapture()}). It still gets its own `payment_attempts` row. A record with no
+ * transaction id to key a row on opens a new row each time.
+ *
+ * An invoice takes its amount, currency and scale from the first record for the order that carries
+ * an amount, and keeps them: captures, refunds and voids never change them. It is paid once a
+ * charge or capture for the order took the money (the records that put a ledger row at Authorized
+ * or Captured), and stays paid. Its status is the latest record's.
  *
  * Best-effort: any database failure (a missing table, a dropped connection) is swallowed so
  * that capturing activity can never break the payment flow that produced it.
  */
 final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
 {
+    /**
+     * The operations whose record writes a ledger row under its own transaction id when it took the payer's money.
+     */
+    private const LEDGER_CHARGE_OPERATIONS = ['PaymentCharged', 'StoredCredentialCharged', 'WalletCharged'];
+
+    /**
+     * The operations whose record releases the authorization or sale it names, when it succeeded.
+     */
+    private const LEDGER_RELEASE_OPERATIONS = ['PaymentVoided', 'AuthorizationReversed'];
+
     /**
      * @param  ConnectionResolverInterface  $resolver  Resolves the database connection the store lives on.
      * @param  string|null  $connection  Connection name to use, or null for the default connection.
@@ -62,16 +91,12 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
         try {
             $this->connection()->transaction(function (ConnectionInterface $db) use ($record): void {
                 $now = Carbon::now();
-                $paid = $record->isPaid();
                 $existing = $this->findInvoice($db, $record);
-                $settlesRecordedHold = $this->capturesRecordedAuthorization($db, $record, $existing);
-                $invoiceId = $this->upsertInvoice($db, $record, $existing, $paid, $settlesRecordedHold, $now);
+                $invoiceId = $this->upsertInvoice($db, $record, $existing, $now);
+
+                $this->postToLedger($db, $record, $invoiceId, $now);
 
                 $db->table($this->table('payment_attempts'))->insert($this->attemptRow($record, $invoiceId, $now));
-
-                if ($paid && ! $settlesRecordedHold) {
-                    $db->table($this->table('payments'))->insert($this->paymentRow($record, $invoiceId, $now));
-                }
 
                 if ($record->operation === 'WebhookReceived') {
                     $db->table($this->table('webhooks'))->insert($this->webhookRow($record, $now));
@@ -103,75 +128,33 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
     }
 
     /**
-     * Whether the record captures a hold the store already recorded as a payment.
-     *
-     * It does when it is a capture and the same gateway has a payment with status Authorized for
-     * either the authorization it captures (the capture's `reference` is that authorization's
-     * transaction id) or its order's invoice. Either match is enough: a capture may be sent without
-     * an order reference, and a driver may give the authorization a different id from the one its
-     * capture addresses. A sale (a charge captured in the same call) is never captured again, so
-     * only an Authorized payment is looked for. That also keeps two partial captures of a hold the
-     * store never saw from counting the first capture as the hold.
-     *
-     * @param  array<array-key, mixed>|null  $invoice  The record's invoice row, or null when it has none yet.
-     */
-    private function capturesRecordedAuthorization(ConnectionInterface $db, PaymentActivityRecord $record, ?array $invoice): bool
-    {
-        if ($record->operation !== 'PaymentCaptured') {
-            return false;
-        }
-
-        $matches = array_filter([
-            'transaction_reference' => $record->reference,
-            'invoice_id' => $invoice === null ? null : Value::int($invoice['id']),
-        ], filled(...));
-
-        if ($matches === []) {
-            return false;
-        }
-
-        return $db->table($this->table('payments'))
-            ->where('gateway', $record->gateway->value)
-            ->where('status', PaymentStatus::Authorized->value)
-            ->where(function (Builder $query) use ($matches): void {
-                foreach ($matches as $column => $value) {
-                    $query->orWhere($column, $value);
-                }
-            })
-            ->exists();
-    }
-
-    /**
      * Fold a record into its invoice (by gateway + order reference), returning the invoice id.
      *
-     * Records without an order reference are not grouped into an invoice. A capture of a hold the
-     * store already recorded as a payment keeps the invoice's amount, currency and scale, which the
-     * authorization set: the capture's own amount may be only part of the hold.
+     * Records without an order reference are not grouped into an invoice. The invoice keeps the
+     * amount the first record for its order carried ({@see firstAmount()}), turns paid when the
+     * record took the payer's money ({@see takesMoney()}) and stays paid, and takes the record's
+     * status and reference when it has them.
      *
      * @param  array<array-key, mixed>|null  $existing  The record's invoice row, or null when it has none yet ({@see findInvoice()}).
-     * @param  bool  $paid  Whether the record took the payer's money ({@see PaymentActivityRecord::isPaid()}).
-     * @param  bool  $settlesRecordedHold  Whether the record captures a recorded authorization ({@see capturesRecordedAuthorization()}).
      */
-    private function upsertInvoice(ConnectionInterface $db, PaymentActivityRecord $record, ?array $existing, bool $paid, bool $settlesRecordedHold, Carbon $now): ?int
+    private function upsertInvoice(ConnectionInterface $db, PaymentActivityRecord $record, ?array $existing, Carbon $now): ?int
     {
         if (! filled($record->orderReference)) {
             return null;
         }
 
         $invoices = $db->table($this->table('invoices'));
+        $paid = $this->takesMoney($record);
 
         if ($existing !== null) {
             $invoicePaid = ($existing['paid_status'] ?? null) === 'paid' || $paid;
             $status = $record->status?->value;
-            $amount = $settlesRecordedHold ? null : $record;
 
             $invoices->where('id', Value::int($existing['id']))->update([
                 'reference_number' => $record->reference ?? $existing['reference_number'],
                 'status' => $status ?? $existing['status'],
                 'paid_status' => $invoicePaid ? 'paid' : 'unpaid',
-                'amount_minor' => $amount->amountMinor ?? $existing['amount_minor'],
-                'currency' => $amount->currency ?? $existing['currency'],
-                'scale' => $amount->scale ?? $existing['scale'],
+                ...$this->firstAmount($record, $existing),
                 'attempts_count' => Value::int($existing['attempts_count'] ?? 0) + 1,
                 'last_activity_at' => $now,
                 'updated_at' => $now,
@@ -195,6 +178,236 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
             'last_activity_at' => $now,
             'created_at' => $now,
             'updated_at' => $now,
+        ]);
+    }
+
+    /**
+     * The amount columns an invoice update writes: the record's amount when the invoice has none yet, and nothing otherwise.
+     *
+     * An invoice's amount is the order's, set by the first record that carries one (a checkout
+     * session, say, or the charge). A later capture may be only part of it, a refund only part of
+     * what was taken, and an increment can make a capture larger, so none of them overwrites it.
+     *
+     * @param  array<array-key, mixed>  $existing  The record's invoice row.
+     * @return array<string, int|string|null>
+     */
+    private function firstAmount(PaymentActivityRecord $record, array $existing): array
+    {
+        if (filled($existing['amount_minor'] ?? null) || blank($record->amountMinor)) {
+            return [];
+        }
+
+        return [
+            'amount_minor' => $record->amountMinor,
+            'currency' => $record->currency,
+            'scale' => $record->scale,
+        ];
+    }
+
+    /**
+     * Whether the record is a charge or capture that took the payer's money, so it puts a ledger row at Authorized or Captured and marks its order paid.
+     *
+     * Money taken is {@see PaymentActivityRecord::isPaid()}: the operation succeeded as Authorized
+     * or Captured. Only a charge, a stored-credential charge, a wallet charge or a capture counts. A
+     * webhook that reports a paid payment does not: the charge or capture it reports records the
+     * money.
+     */
+    private function takesMoney(PaymentActivityRecord $record): bool
+    {
+        return $record->isPaid()
+            && ($record->operation === 'PaymentCaptured' || in_array($record->operation, self::LEDGER_CHARGE_OPERATIONS, true));
+    }
+
+    /**
+     * Whether the record is a void or reversal that succeeded, so it releases the ledger row of the transaction it names.
+     *
+     * A void or reversal still pending, or whose outcome the gateway did not give, releases nothing.
+     */
+    private function releasesPayment(PaymentActivityRecord $record): bool
+    {
+        return $record->success === true
+            && in_array($record->operation, self::LEDGER_RELEASE_OPERATIONS, true)
+            && in_array($record->status, [PaymentStatus::Voided, PaymentStatus::Reversed], true);
+    }
+
+    /**
+     * Apply a record to the `payments` ledger: a charge or capture that took money, or a void or reversal that released it.
+     *
+     * Any other record (a refund, a webhook, a checkout session, a 3-D Secure leg, a decline, or
+     * anything pending) leaves the ledger as it is. Runs before the record's own attempt row is
+     * written, so a capture is compared only with the captures recorded before it
+     * ({@see repeatsRecordedCapture()}).
+     *
+     * @param  int|null  $invoiceId  The record's invoice, given to a row that has none yet.
+     */
+    private function postToLedger(ConnectionInterface $db, PaymentActivityRecord $record, ?int $invoiceId, Carbon $now): void
+    {
+        if ($this->releasesPayment($record)) {
+            $this->postRelease($db, $record, $invoiceId);
+
+            return;
+        }
+
+        if (! $this->takesMoney($record)) {
+            return;
+        }
+
+        if ($record->operation === 'PaymentCaptured') {
+            $this->postCapture($db, $record, $invoiceId, $now);
+
+            return;
+        }
+
+        $this->postCharge($db, $record, $invoiceId, $now);
+    }
+
+    /**
+     * Write a charge that took money to the ledger row of its own transaction id.
+     *
+     * With no row yet, the charge opens one with its status and amount. A row still Authorized takes
+     * the charge's status and amount, which leaves it as it was when the same charge is recorded
+     * again. A row that has moved on (captured, voided or reversed) keeps what it has: the charge is
+     * older news than what moved it.
+     *
+     * @param  int|null  $invoiceId  The record's invoice.
+     */
+    private function postCharge(ConnectionInterface $db, PaymentActivityRecord $record, ?int $invoiceId, Carbon $now): void
+    {
+        $payment = $this->findPayment($db, $record, $record->transactionId);
+
+        if ($payment === null) {
+            $db->table($this->table('payments'))->insert($this->paymentRow($record, $record->transactionId, $record->status, $invoiceId, $now));
+
+            return;
+        }
+
+        if (($payment['status'] ?? null) !== PaymentStatus::Authorized->value) {
+            return;
+        }
+
+        $this->updatePayment($db, $payment, $invoiceId, [
+            'status' => $record->status?->value,
+            'amount_minor' => $record->amountMinor,
+            'currency' => $record->currency,
+            'scale' => $record->scale,
+        ]);
+    }
+
+    /**
+     * Write a capture that took money to the ledger row of the authorization it captures.
+     *
+     * The authorization is the record's `reference`. Its row moves to Captured, and its amount
+     * becomes the total captured so far: the capture's amount when the row was not yet Captured
+     * (it held the authorized amount), or the row's amount plus the capture's when it was. A row
+     * that does not exist yet is opened under the authorization's id with the capture's amount. A
+     * capture already recorded adds nothing ({@see repeatsRecordedCapture()}).
+     *
+     * @param  int|null  $invoiceId  The record's invoice.
+     */
+    private function postCapture(ConnectionInterface $db, PaymentActivityRecord $record, ?int $invoiceId, Carbon $now): void
+    {
+        if ($this->repeatsRecordedCapture($db, $record)) {
+            return;
+        }
+
+        $payment = $this->findPayment($db, $record, $record->reference);
+
+        if ($payment === null) {
+            $db->table($this->table('payments'))->insert($this->paymentRow($record, $record->reference, PaymentStatus::Captured, $invoiceId, $now));
+
+            return;
+        }
+
+        $capturedBefore = ($payment['status'] ?? null) === PaymentStatus::Captured->value ? Value::int($payment['amount_minor'] ?? 0) : 0;
+
+        $this->updatePayment($db, $payment, $invoiceId, [
+            'status' => PaymentStatus::Captured->value,
+            'amount_minor' => blank($record->amountMinor) ? $payment['amount_minor'] : $capturedBefore + $record->amountMinor,
+            'currency' => $record->currency ?? $payment['currency'],
+            'scale' => $record->scale ?? $payment['scale'],
+        ]);
+    }
+
+    /**
+     * Set the ledger row of the transaction a void or reversal released (the record's `reference`) to Voided or Reversed.
+     *
+     * The amount stays: it is what the authorization or sale held or took. A release of a
+     * transaction the ledger has no row for opens none.
+     *
+     * @param  int|null  $invoiceId  The record's invoice.
+     */
+    private function postRelease(ConnectionInterface $db, PaymentActivityRecord $record, ?int $invoiceId): void
+    {
+        $payment = $this->findPayment($db, $record, $record->reference);
+
+        if ($payment === null) {
+            return;
+        }
+
+        $this->updatePayment($db, $payment, $invoiceId, ['status' => $record->status?->value]);
+    }
+
+    /**
+     * Whether `payment_attempts` already holds this capture, so adding its amount again would count it twice.
+     *
+     * It does when an attempt has the same gateway, operation, transaction id, authorization
+     * (`reference`), status and amount. The amount is part of the match because some drivers answer
+     * every partial capture of a hold with the hold's own id, and two such captures of different
+     * amounts are two captures. Two captures of the same hold, answered with the same id and of the
+     * same amount, cannot be told apart and count once. A capture with no transaction id is never
+     * taken for a repeat.
+     */
+    private function repeatsRecordedCapture(ConnectionInterface $db, PaymentActivityRecord $record): bool
+    {
+        if (blank($record->transactionId)) {
+            return false;
+        }
+
+        return $db->table($this->table('payment_attempts'))
+            ->where('gateway', $record->gateway->value)
+            ->where('operation', $record->operation)
+            ->where('transaction_id', $record->transactionId)
+            ->where('reference', $record->reference)
+            ->where('status', $record->status?->value)
+            ->where('amount_minor', $record->amountMinor)
+            ->exists();
+    }
+
+    /**
+     * The ledger row for a transaction id on the record's gateway, or null when there is none or the id is blank.
+     *
+     * A blank id names no transaction, so it never matches a row.
+     *
+     * @param  string|null  $transactionReference  The gateway's id for the authorization or sale.
+     * @return array<array-key, mixed>|null The payment row's columns.
+     */
+    private function findPayment(ConnectionInterface $db, PaymentActivityRecord $record, ?string $transactionReference): ?array
+    {
+        if (blank($transactionReference)) {
+            return null;
+        }
+
+        $payment = $db->table($this->table('payments'))
+            ->where('gateway', $record->gateway->value)
+            ->where('transaction_reference', $transactionReference)
+            ->orderBy('id')
+            ->first();
+
+        return $payment === null ? null : (array) $payment;
+    }
+
+    /**
+     * Update a ledger row with the given values, linking it to the record's invoice when it has none yet.
+     *
+     * @param  array<array-key, mixed>  $payment  The payment row ({@see findPayment()}).
+     * @param  int|null  $invoiceId  The record's invoice.
+     * @param  array<string, mixed>  $values  The columns to set.
+     */
+    private function updatePayment(ConnectionInterface $db, array $payment, ?int $invoiceId, array $values): void
+    {
+        $db->table($this->table('payments'))->where('id', Value::int($payment['id']))->update([
+            ...$values,
+            'invoice_id' => $payment['invoice_id'] ?? $invoiceId,
         ]);
     }
 
@@ -224,19 +437,22 @@ final readonly class RecordActivityToDatabase implements RecordsPaymentActivity
     }
 
     /**
-     * The column values for one recorded payment: an outcome that took the payer's money.
+     * The column values for a new ledger row: an authorization or sale that took the payer's money.
      *
+     * @param  string|null  $transactionReference  The gateway's id for the authorization or sale the row is keyed by.
+     * @param  PaymentStatus|null  $status  The status the row opens with.
+     * @param  int|null  $invoiceId  The record's invoice.
      * @return array<string, mixed>
      */
-    private function paymentRow(PaymentActivityRecord $record, ?int $invoiceId, Carbon $now): array
+    private function paymentRow(PaymentActivityRecord $record, ?string $transactionReference, ?PaymentStatus $status, ?int $invoiceId, Carbon $now): array
     {
         return [
             'uid' => $this->uuid(),
             'invoice_id' => $invoiceId,
             'gateway' => $record->gateway->value,
             'method_type' => $record->operation,
-            'transaction_reference' => $record->transactionId,
-            'status' => $record->status?->value,
+            'transaction_reference' => $transactionReference,
+            'status' => $status?->value,
             'amount_minor' => $record->amountMinor,
             'currency' => $record->currency,
             'scale' => $record->scale,
