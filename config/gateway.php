@@ -162,6 +162,40 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Hosted card fields
+    |--------------------------------------------------------------------------
+    |
+    | Lets a merchant render CyberSource Microform card fields on their own page
+    | while the payer's browser drives 3-D Secure and the charge through a few
+    | package routes. HostedFieldsCheckout::start() mints a session on your server
+    | and signs it into a short-lived client token; the browser presents that token
+    | as a bearer token, never your gateway credentials. CyberSource only.
+    |
+    | `secret` signs the client tokens (HS256); when it is empty the application
+    | key is used. `ttl` is how long a session and its token stay valid, in
+    | seconds. `cache` names the cache store holding 3-D Secure results, pay
+    | outcomes and locks; it must be shared by every web server and support atomic
+    | locks (null uses the default store).
+    |
+    | The routes are off by default. When enabled they are served under `prefix`
+    | behind `middleware` and the package's own token, origin and CORS check. Keep
+    | the prefix out of your application's own CORS paths (config/cors.php), and
+    | keep session and CSRF middleware (the "web" group) off these routes.
+    |
+    */
+    'hosted_fields' => [
+        'secret' => env('GATEWAY_HOSTED_FIELDS_SECRET'),
+        'ttl' => (int) env('GATEWAY_HOSTED_FIELDS_TTL', 1800),
+        'cache' => env('GATEWAY_HOSTED_FIELDS_CACHE_STORE'),
+        'routes' => [
+            'enabled' => (bool) env('GATEWAY_HOSTED_FIELDS_ROUTES', false),
+            'prefix' => env('GATEWAY_HOSTED_FIELDS_PREFIX', 'hyprpay/hosted-fields'),
+            'middleware' => ['throttle:60,1'],
+        ],
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Gateway credentials (fallback)
     |--------------------------------------------------------------------------
     |

@@ -38,9 +38,12 @@ use Hyprpay\Payments\Infrastructure\Dashboard\Queries\RecentLogEntries;
 use Hyprpay\Payments\Infrastructure\Events\LaravelEventDispatcher;
 use Hyprpay\Payments\Infrastructure\Events\LoggingPaymentEventListener;
 use Hyprpay\Payments\Infrastructure\Events\RecordingPaymentEventListener;
+use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
+use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
 use Hyprpay\Payments\Infrastructure\Http\ApiResponseRecorder;
 use Hyprpay\Payments\Infrastructure\Http\LaravelHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\LoggingHttpClient;
+use Hyprpay\Payments\Infrastructure\Http\Middleware\AuthenticateHostedFieldsSession;
 use Hyprpay\Payments\Infrastructure\Http\Middleware\AuthorizeDashboard;
 use Hyprpay\Payments\Infrastructure\Http\RateLimitingHttpClient;
 use Hyprpay\Payments\Infrastructure\Http\RecordingHttpClient;
@@ -203,6 +206,38 @@ final class GatewayServiceProvider extends ServiceProvider
         $this->app->when(LoggingPaymentEventListener::class)
             ->needs(LoggerInterface::class)
             ->give(static fn (Application $app): LoggerInterface => self::packageLogger($app));
+
+        $this->registerHostedFields();
+    }
+
+    /**
+     * Bind the hosted card fields token signer and checkout to their configuration.
+     *
+     * The token secret falls back to the application key when no dedicated secret is set, and
+     * the checkout's state lives in the configured cache store. Like the factory, the checkout
+     * dispatches events only while `gateway.events.enabled` is on.
+     */
+    private function registerHostedFields(): void
+    {
+        $this->app->bind(HostedFieldsTokens::class, static function (Application $app): HostedFieldsTokens {
+            $config = $app->make(ConfigRepository::class);
+
+            return new HostedFieldsTokens(
+                Value::nullableString($config->get('gateway.hosted_fields.secret')) ?? Value::string($config->get('app.key')),
+            );
+        });
+
+        $this->app->bind(HostedFieldsCheckout::class, static function (Application $app): HostedFieldsCheckout {
+            $config = $app->make(ConfigRepository::class);
+
+            return new HostedFieldsCheckout(
+                $app->make(PaymentGatewayFactory::class),
+                $app->make(HostedFieldsTokens::class),
+                $app->make(CacheFactory::class)->store(Value::nullableString($config->get('gateway.hosted_fields.cache'))),
+                Value::bool($config->get('gateway.events.enabled', true)) ? $app->make(EventDispatcher::class) : null,
+                Value::int($config->get('gateway.hosted_fields.ttl'), 1800),
+            );
+        });
     }
 
     /**
@@ -246,8 +281,9 @@ final class GatewayServiceProvider extends ServiceProvider
     }
 
     /**
-     * Register the payment-event listeners and mount the dashboard (when enabled), then —
-     * in the console — publish the package assets and register the reconciliation commands.
+     * Register the payment-event listeners and mount the dashboard and the hosted card fields
+     * routes (each when enabled); in the console, also publish the package assets and register
+     * the reconciliation commands.
      */
     public function boot(): void
     {
@@ -262,6 +298,7 @@ final class GatewayServiceProvider extends ServiceProvider
         }
 
         $this->bootDashboard($config);
+        $this->bootHostedFields($config);
         $this->bootActivityStore($config);
 
         if (! $this->app->runningInConsole()) {
@@ -345,11 +382,46 @@ final class GatewayServiceProvider extends ServiceProvider
      */
     private function dashboardMiddleware(ConfigRepository $config): array
     {
-        $middleware = $config->get('gateway.dashboard.middleware', ['web']);
+        return $this->configuredMiddleware($config, 'gateway.dashboard.middleware', ['web']);
+    }
+
+    /**
+     * Mount the hosted card fields routes when enabled.
+     *
+     * The host's middleware runs first (rate limiting, by default), then
+     * AuthenticateHostedFieldsSession verifies the client token and origin and answers CORS.
+     */
+    private function bootHostedFields(ConfigRepository $config): void
+    {
+        if (! Value::bool($config->get('gateway.hosted_fields.routes.enabled'))) {
+            return;
+        }
+
+        Route::group([
+            'prefix' => Value::string($config->get('gateway.hosted_fields.routes.prefix'), 'hyprpay/hosted-fields'),
+            'as' => 'hyprpay.hosted-fields.',
+            'middleware' => [
+                ...$this->configuredMiddleware($config, 'gateway.hosted_fields.routes.middleware', []),
+                AuthenticateHostedFieldsSession::class,
+            ],
+        ], function (): void {
+            $this->loadRoutesFrom(__DIR__.'/../../routes/hosted-fields.php');
+        });
+    }
+
+    /**
+     * Resolve a host-configured middleware list, falling back to the default when it is not a list.
+     *
+     * @param  list<string>  $default
+     * @return list<string>
+     */
+    private function configuredMiddleware(ConfigRepository $config, string $key, array $default): array
+    {
+        $middleware = $config->get($key, $default);
 
         return is_array($middleware)
             ? array_values(array_map(static fn (mixed $item): string => Value::string($item), $middleware))
-            : ['web'];
+            : $default;
     }
 
     /**

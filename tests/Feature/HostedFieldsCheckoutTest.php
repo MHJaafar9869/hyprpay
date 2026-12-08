@@ -1,0 +1,430 @@
+<?php
+
+declare(strict_types=1);
+
+use Hyprpay\Payments\Application\PaymentGatewayFactory;
+use Hyprpay\Payments\Domain\Command\HostedFieldsSessionRequest;
+use Hyprpay\Payments\Domain\Contract\HttpClient;
+use Hyprpay\Payments\Domain\Enum\GatewayName;
+use Hyprpay\Payments\Domain\Enum\HostedFieldsError;
+use Hyprpay\Payments\Domain\Enum\PaymentStatus;
+use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
+use Hyprpay\Payments\Domain\Event\PaymentEvent;
+use Hyprpay\Payments\Domain\Exception\UnsupportedOperationException;
+use Hyprpay\Payments\Domain\Http\HttpRequest;
+use Hyprpay\Payments\Domain\Http\HttpResponse;
+use Hyprpay\Payments\Domain\Result\IssuedHostedFieldsSession;
+use Hyprpay\Payments\Domain\Result\PayerAuthResult;
+use Hyprpay\Payments\Domain\Result\PaymentResult;
+use Hyprpay\Payments\Domain\ValueObject\Money;
+use Hyprpay\Payments\Infrastructure\Events\RecordingEventDispatcher;
+use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
+use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
+use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\Repository;
+
+/**
+ * Build a checkout over the given HTTP client, an in-memory cache, and a recording dispatcher.
+ */
+function hostedFieldsCheckout(HttpClient $http, ?RecordingEventDispatcher $events = null): HostedFieldsCheckout
+{
+    $events ??= new RecordingEventDispatcher;
+
+    return new HostedFieldsCheckout(
+        new PaymentGatewayFactory($http, recordingResolver(testCredentials()), $events),
+        new HostedFieldsTokens('test-secret'),
+        new Repository(new ArrayStore),
+        $events,
+    );
+}
+
+/**
+ * An HTTP client that answers from a queue, and on the charge call runs a hook instead.
+ */
+function hostedFieldsChargeHook(Closure $onCharge, FakeHttpClient $answers): HttpClient
+{
+    return new class($onCharge, $answers) implements HttpClient
+    {
+        public int $charges = 0;
+
+        public function __construct(private readonly Closure $onCharge, private readonly FakeHttpClient $answers) {}
+
+        public function send(HttpRequest $request): HttpResponse
+        {
+            if (! str_ends_with($request->url, '/pts/v2/payments')) {
+                return $this->answers->send($request);
+            }
+
+            $this->charges++;
+
+            return ($this->onCharge)($request);
+        }
+    };
+}
+
+/**
+ * A CyberSource Microform capture-context answer.
+ */
+function microformContext(): string
+{
+    return fakeJwt(['ctx' => [['data' => ['clientLibrary' => 'https://lib.test/microform.js', 'clientLibraryIntegrity' => 'sha256-mf']]]]);
+}
+
+/**
+ * A frictionless 3-D Secure enrollment answer carrying the server's own cryptogram.
+ *
+ * @return array<string, mixed>
+ */
+function frictionlessEnrollment(): array
+{
+    return [
+        'status' => 'AUTHENTICATION_SUCCESSFUL',
+        'consumerAuthenticationInformation' => [
+            'authenticationTransactionId' => 'auth-1',
+            'cavv' => 'SERVER-CAVV',
+            'xid' => 'SERVER-XID',
+            'eciRaw' => '05',
+            'ecommerceIndicator' => 'vbv',
+            'specificationVersion' => '2.2.0',
+            'directoryServerTransactionId' => 'ds-1',
+            'paresStatus' => 'Y',
+            'veresEnrolled' => 'Y',
+            'accessToken' => 'not-for-the-charge',
+        ],
+    ];
+}
+
+/**
+ * A 3-D Secure enrollment answer that asks for a challenge.
+ *
+ * @return array<string, mixed>
+ */
+function challengeEnrollment(): array
+{
+    return [
+        'status' => 'PENDING_AUTHENTICATION',
+        'consumerAuthenticationInformation' => [
+            'authenticationTransactionId' => 'auth-2',
+            'stepUpUrl' => 'https://acs.test/step-up',
+            'accessToken' => 'step-up-jwt',
+            'veresEnrolled' => 'Y',
+        ],
+    ];
+}
+
+/**
+ * The body of the last charge request the client recorded.
+ *
+ * @return array<string, mixed>
+ */
+function lastChargeBody(FakeHttpClient $http): array
+{
+    $charges = array_values(array_filter(
+        $http->recorded(),
+        static fn (HttpRequest $request): bool => str_ends_with($request->url, '/pts/v2/payments'),
+    ));
+
+    $last = $charges === [] ? null : $charges[array_key_last($charges)];
+
+    return json_decode((string) $last?->body, true) ?? [];
+}
+
+/**
+ * Count the charge requests the client recorded.
+ */
+function chargeCount(FakeHttpClient $http): int
+{
+    return count(array_filter(
+        $http->recorded(),
+        static fn (HttpRequest $request): bool => str_ends_with($request->url, '/pts/v2/payments'),
+    ));
+}
+
+/**
+ * The HostedFieldsCharged events a dispatcher recorded.
+ *
+ * @return list<HostedFieldsCharged>
+ */
+function hostedFieldsChargedEvents(RecordingEventDispatcher $events): array
+{
+    return array_values(array_filter(
+        $events->dispatched(),
+        static fn (PaymentEvent $event): bool => $event instanceof HostedFieldsCharged,
+    ));
+}
+
+it('starts a session bound to the page origin and signs it into a client token', function (): void {
+    $http = (new FakeHttpClient)->queueBody(microformContext());
+    $checkout = hostedFieldsCheckout($http);
+
+    $issued = $checkout->start(new HostedFieldsSessionRequest(
+        reference: 'ORDER-1',
+        money: Money::minor(25000, 'USD'),
+        origin: 'https://Shop.example.com/',
+        returnUrl: 'https://shop.example.com/3ds/return',
+    ));
+
+    $session = (new HostedFieldsTokens('test-secret'))->verify($issued->clientToken, 'https://shop.example.com');
+    $body = json_decode((string) $http->lastRequest()?->body, true);
+
+    expect($http->lastRequest()?->url)->toBe('https://apitest.cybersource.com/microform/v2/sessions')
+        ->and($body['targetOrigins'])->toBe(['https://shop.example.com'])
+        ->and($session->id)->toBe($issued->session->id)
+        ->and($session->reference)->toBe('ORDER-1')
+        ->and($session->money->minorAmount)->toBe(25000)
+        ->and($session->returnUrl)->toBe('https://shop.example.com/3ds/return')
+        ->and($issued->toArray())->toMatchArray([
+            'client_token' => $issued->clientToken,
+            'capture_context' => microformContext(),
+            'client_library' => 'https://lib.test/microform.js',
+            'client_library_integrity' => 'sha256-mf',
+        ])
+        ->and($checkout->allowsOrigin('https://shop.example.com'))->toBeTrue()
+        ->and($checkout->allowsOrigin('https://evil.example.com'))->toBeFalse();
+});
+
+it('gives every session its own id', function (): void {
+    $http = (new FakeHttpClient)->queueBody(microformContext())->queueBody(microformContext());
+    $checkout = hostedFieldsCheckout($http);
+    $request = new HostedFieldsSessionRequest('ORDER-1', Money::minor(25000, 'USD'), 'https://shop.example.com');
+
+    expect($checkout->start($request)->session->id)->not->toBe($checkout->start($request)->session->id);
+});
+
+it('refuses to start a session on a gateway other than CyberSource', function (): void {
+    $http = new FakeHttpClient;
+
+    expect(fn (): IssuedHostedFieldsSession => hostedFieldsCheckout($http)->start(new HostedFieldsSessionRequest(
+        reference: 'ORDER-1',
+        money: Money::minor(25000, 'EGP'),
+        origin: 'https://shop.example.com',
+        gateway: GatewayName::Fawry,
+    )))->toThrow(UnsupportedOperationException::class, "does not support the 'hosted fields' operation")
+        ->and($http->requestCount())->toBe(0);
+});
+
+it('refuses to start a session without a bare origin, a reference, or a positive amount', function (string $reference, int $amount, string $origin): void {
+    $http = new FakeHttpClient;
+
+    expect(fn (): IssuedHostedFieldsSession => hostedFieldsCheckout($http)->start(new HostedFieldsSessionRequest($reference, Money::minor($amount, 'USD'), $origin)))
+        ->toThrow(InvalidArgumentException::class)
+        ->and($http->requestCount())->toBe(0);
+})->with([
+    'a page url' => ['ORDER-1', 25000, 'https://shop.example.com/checkout'],
+    'no reference' => ['', 25000, 'https://shop.example.com'],
+    'a zero amount' => ['ORDER-1', 0, 'https://shop.example.com'],
+]);
+
+it('charges with the 3-D Secure result the server received, and the session amount and reference', function (): void {
+    $http = (new FakeHttpClient)
+        ->queueJson(frictionlessEnrollment())
+        ->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession(['capture' => false]);
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $checkout->enrollPayerAuth($session, $card);
+    $result = $checkout->pay($session, $card);
+
+    $body = lastChargeBody($http);
+
+    expect($result->status)->toBe(PaymentStatus::Authorized)
+        ->and($result->transactionId)->toBe('txn-1')
+        ->and($body['orderInformation']['amountDetails'])->toBe(['totalAmount' => '250.00', 'currency' => 'USD'])
+        ->and($body['clientReferenceInformation'])->toBe(['code' => 'ORDER-1', 'transactionId' => 'session-1'])
+        ->and($body['processingInformation'])->toBe(['capture' => false, 'commerceIndicator' => 'vbv'])
+        ->and($body['consumerAuthenticationInformation'])->toEqual([
+            'cavv' => 'SERVER-CAVV',
+            'xid' => 'SERVER-XID',
+            'paresStatus' => 'Y',
+            'veresEnrolled' => 'Y',
+            'directoryServerTransactionId' => 'ds-1',
+            'paSpecificationVersion' => '2.2.0',
+            'authenticationTransactionId' => 'auth-1',
+            'eciRaw' => '05',
+        ])
+        ->and($http->lastRequest()?->header('v-c-idempotency-id'))->toBe('session-1');
+});
+
+it('refuses a 3-D Secure result earned with a different transient token', function (): void {
+    $http = (new FakeHttpClient)->queueJson(frictionlessEnrollment());
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession();
+
+    $checkout->enrollPayerAuth($session, fakeJwt(['jti' => 'card-1']));
+
+    expect(hostedFieldsError(fn (): PaymentResult => $checkout->pay($session, fakeJwt(['jti' => 'card-1', 'edited' => true]))))
+        ->toBe(HostedFieldsError::PayerAuthRequired)
+        ->and(chargeCount($http))->toBe(0);
+});
+
+it('does not let one session use the 3-D Secure result of another', function (): void {
+    $http = (new FakeHttpClient)->queueJson(frictionlessEnrollment());
+    $checkout = hostedFieldsCheckout($http);
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $checkout->enrollPayerAuth(hostedFieldsSession(['id' => 'session-1']), $card);
+
+    expect(hostedFieldsError(fn (): PaymentResult => $checkout->pay(hostedFieldsSession(['id' => 'session-2']), $card)))
+        ->toBe(HostedFieldsError::PayerAuthRequired)
+        ->and(chargeCount($http))->toBe(0);
+});
+
+it('finishes a challenge with the authentication id the server enrolled, then charges with the validated result', function (): void {
+    $http = (new FakeHttpClient)
+        ->queueJson(challengeEnrollment())
+        ->queueJson(['status' => 'AUTHENTICATION_SUCCESSFUL', 'consumerAuthenticationInformation' => ['cavv' => 'VALIDATED-CAVV', 'eciRaw' => '05', 'ecommerceIndicator' => 'vbv']])
+        ->queueJson(['id' => 'txn-2', 'status' => 'AUTHORIZED']);
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession();
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $enrolled = $checkout->enrollPayerAuth($session, $card);
+    $beforeValidation = hostedFieldsError(fn (): PaymentResult => $checkout->pay($session, $card));
+    $checkout->validatePayerAuth($session, $card);
+    $validateBody = json_decode((string) $http->recorded()[1]->body, true);
+    $checkout->pay($session, $card);
+
+    expect($enrolled->requiresChallenge())->toBeTrue()
+        ->and($beforeValidation)->toBe(HostedFieldsError::PayerAuthRequired)
+        ->and($validateBody['consumerAuthenticationInformation']['authenticationTransactionId'])->toBe('auth-2')
+        ->and(lastChargeBody($http)['consumerAuthenticationInformation'])->toEqual([
+            'authenticationTransactionId' => 'auth-2',
+            'eciRaw' => '05',
+            'cavv' => 'VALIDATED-CAVV',
+        ]);
+});
+
+it('refuses to validate a card the session never enrolled', function (): void {
+    $http = new FakeHttpClient;
+
+    expect(hostedFieldsError(fn (): PayerAuthResult => hostedFieldsCheckout($http)->validatePayerAuth(hostedFieldsSession(), fakeJwt(['jti' => 'card-1']))))
+        ->toBe(HostedFieldsError::PayerAuthRequired)
+        ->and($http->requestCount())->toBe(0);
+});
+
+it('refuses to charge a card whose authentication failed', function (): void {
+    $http = (new FakeHttpClient)->queueJson([
+        'status' => 'AUTHENTICATION_FAILED',
+        'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-3', 'paresStatus' => 'N'],
+    ]);
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $checkout->enrollPayerAuth($session, $card);
+
+    expect(hostedFieldsError(fn (): PaymentResult => $checkout->pay($session, $card)))->toBe(HostedFieldsError::PayerAuthFailed)
+        ->and(chargeCount($http))->toBe(0);
+});
+
+it('charges without 3-D Secure only when the session does not require it', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'txn-3', 'status' => 'AUTHORIZED']);
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    $required = hostedFieldsError(fn (): PaymentResult => hostedFieldsCheckout($http)->pay(hostedFieldsSession(), $card));
+    $result = hostedFieldsCheckout($http)->pay(hostedFieldsSession(['requirePayerAuth' => false]), $card);
+
+    expect($required)->toBe(HostedFieldsError::PayerAuthRequired)
+        ->and($result->status)->toBe(PaymentStatus::Authorized)
+        ->and(lastChargeBody($http))->not->toHaveKey('consumerAuthenticationInformation')
+        ->and(chargeCount($http))->toBe(1);
+});
+
+it('charges a session once and replays the outcome on every later call', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['id' => 'txn-4', 'status' => 'AUTHORIZED']);
+    $events = new RecordingEventDispatcher;
+    $checkout = hostedFieldsCheckout($http, $events);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $first = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $second = $checkout->pay($session, fakeJwt(['jti' => 'card-2']));
+    $charged = hostedFieldsChargedEvents($events);
+
+    expect($first->status)->toBe(PaymentStatus::Authorized)
+        ->and($second->status)->toBe(PaymentStatus::Authorized)
+        ->and($second->transactionId)->toBe('txn-4')
+        ->and(chargeCount($http))->toBe(1)
+        ->and($charged)->toHaveCount(1)
+        ->and($charged[0]->sessionId)->toBe('session-1')
+        ->and($charged[0]->orderReference)->toBe('ORDER-1')
+        ->and($charged[0]->money->minorAmount)->toBe(25000)
+        ->and($charged[0]->result->transactionId)->toBe('txn-4');
+});
+
+it('refuses a second charge while the first is still running', function (): void {
+    $checkout = null;
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+    $nested = null;
+    $http = hostedFieldsChargeHook(function () use (&$checkout, &$nested, $session): HttpResponse {
+        $nested = hostedFieldsError(fn (): PaymentResult => $checkout->pay($session, fakeJwt(['jti' => 'card-2'])));
+
+        return new HttpResponse(201, (string) json_encode(['id' => 'txn-5', 'status' => 'AUTHORIZED']));
+    }, new FakeHttpClient);
+    $checkout = hostedFieldsCheckout($http);
+
+    $result = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect($nested)->toBe(HostedFieldsError::InProgress)
+        ->and($result->transactionId)->toBe('txn-5')
+        ->and($http->charges)->toBe(1);
+});
+
+it('reports a charge whose answer was lost as pending, and replays it as pending', function (): void {
+    $events = new RecordingEventDispatcher;
+    $http = hostedFieldsChargeHook(static fn (): HttpResponse => throw new RuntimeException('Connection timed out'), new FakeHttpClient);
+    $checkout = hostedFieldsCheckout($http, $events);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $first = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $replay = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $charged = hostedFieldsChargedEvents($events);
+
+    expect($first->status)->toBe(PaymentStatus::Pending)
+        ->and($first->success)->toBeFalse()
+        ->and($first->code)->toBe('outcome_unknown')
+        ->and($replay->status)->toBe(PaymentStatus::Pending)
+        ->and($http->charges)->toBe(1)
+        ->and($charged)->toHaveCount(1)
+        ->and($charged[0]->result->status)->toBe(PaymentStatus::Pending);
+});
+
+it('reports a server error from the gateway as pending, not failed', function (): void {
+    $http = (new FakeHttpClient)->queueBody('{"reason":"SERVER_ERROR"}', 502);
+
+    $result = hostedFieldsCheckout($http)->pay(hostedFieldsSession(['requirePayerAuth' => false]), fakeJwt(['jti' => 'card-1']));
+
+    expect($result->status)->toBe(PaymentStatus::Pending);
+});
+
+it('reports a request the gateway refused outright as failed', function (): void {
+    $http = (new FakeHttpClient)->queueJson(['status' => 'INVALID_REQUEST', 'reason' => 'MISSING_FIELD', 'message' => 'Declined - The request is missing one or more fields'], 400);
+
+    $result = hostedFieldsCheckout($http)->pay(hostedFieldsSession(['requirePayerAuth' => false]), fakeJwt(['jti' => 'card-1']));
+
+    expect($result->status)->toBe(PaymentStatus::Failed)
+        ->and($result->code)->toBe('MISSING_FIELD')
+        ->and($result->message)->toBe('Declined - The request is missing one or more fields');
+});
+
+it('refuses every step of an expired session without calling the gateway', function (): void {
+    $http = new FakeHttpClient;
+    $checkout = hostedFieldsCheckout($http);
+    $session = hostedFieldsSession(['expiresAt' => new DateTimeImmutable('-1 minute'), 'requirePayerAuth' => false]);
+    $card = fakeJwt(['jti' => 'card-1']);
+
+    expect(hostedFieldsError(fn (): mixed => $checkout->context($session)))->toBe(HostedFieldsError::SessionExpired)
+        ->and(hostedFieldsError(fn (): mixed => $checkout->enrollPayerAuth($session, $card)))->toBe(HostedFieldsError::SessionExpired)
+        ->and(hostedFieldsError(fn (): mixed => $checkout->pay($session, $card)))->toBe(HostedFieldsError::SessionExpired)
+        ->and($http->requestCount())->toBe(0);
+});
+
+it('refuses to pay a session for another gateway', function (): void {
+    $http = new FakeHttpClient;
+    $session = hostedFieldsSession(['gateway' => GatewayName::Paymob]);
+
+    expect(fn (): PaymentResult => hostedFieldsCheckout($http)->pay($session, fakeJwt(['jti' => 'card-1'])))
+        ->toThrow(UnsupportedOperationException::class)
+        ->and($http->requestCount())->toBe(0);
+});

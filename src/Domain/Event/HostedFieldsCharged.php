@@ -1,0 +1,46 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hyprpay\Payments\Domain\Event;
+
+use Hyprpay\Payments\Domain\Enum\GatewayName;
+use Hyprpay\Payments\Domain\Enum\PaymentStatus;
+use Hyprpay\Payments\Domain\Result\PaymentResult;
+use Hyprpay\Payments\Domain\ValueObject\Money;
+
+/**
+ * Emitted once per hosted card fields session, when its charge first reaches an outcome.
+ *
+ * Listen for this to record a hosted fields payment against the order it was started for. It
+ * fires for every outcome, including the one the ordinary {@see PaymentCharged} event cannot
+ * report: a charge whose answer was lost, carried here as a {@see PaymentStatus::Pending}
+ * result. Treat a pending outcome as "may have been charged": reconcile it by the session id
+ * (sent as the charge's merchant transaction id) before taking another payment for the order.
+ * A replayed pay call for the same session does not emit it again.
+ */
+final readonly class HostedFieldsCharged implements PaymentEvent
+{
+    /**
+     * @param  GatewayName  $gateway  The gateway that ran the charge.
+     * @param  string  $sessionId  Hosted fields session id; also the charge's idempotency key and merchant transaction id.
+     * @param  string  $orderReference  Merchant order reference the session was started for.
+     * @param  Money  $money  Amount and currency charged, as fixed by the session.
+     * @param  PaymentResult  $result  Outcome of the charge; Pending when the gateway's answer was lost.
+     */
+    public function __construct(
+        public GatewayName $gateway,
+        public string $sessionId,
+        public string $orderReference,
+        public Money $money,
+        public PaymentResult $result,
+    ) {}
+
+    /**
+     * The gateway that ran the charge.
+     */
+    public function gateway(): GatewayName
+    {
+        return $this->gateway;
+    }
+}

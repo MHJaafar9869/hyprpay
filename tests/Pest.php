@@ -5,7 +5,11 @@ declare(strict_types=1);
 use Firebase\JWT\JWT;
 use Hyprpay\Payments\Domain\Contract\CredentialResolver;
 use Hyprpay\Payments\Domain\Enum\GatewayName;
+use Hyprpay\Payments\Domain\Enum\HostedFieldsError;
+use Hyprpay\Payments\Domain\Exception\HostedFieldsException;
 use Hyprpay\Payments\Domain\ValueObject\GatewayCredentials;
+use Hyprpay\Payments\Domain\ValueObject\HostedFieldsSession;
+use Hyprpay\Payments\Domain\ValueObject\Money;
 
 /**
  * A recording CredentialResolver that returns fixed credentials and notes when it ran.
@@ -112,6 +116,41 @@ function testResultJwtPublicJwk(string $kid = 'test-kid', ?string $privateKeyPem
 function signedResultJwt(array $claims, string $kid = 'test-kid', ?string $privateKeyPem = null): string
 {
     return JWT::encode($claims, $privateKeyPem ?? testResultJwtPrivateKey(), 'RS256', $kid);
+}
+
+/**
+ * Build a hosted card fields session for a 250.00 USD order on https://shop.example.com.
+ *
+ * @param  array<string, mixed>  $overrides  Constructor arguments to replace, by name.
+ */
+function hostedFieldsSession(array $overrides = []): HostedFieldsSession
+{
+    return new HostedFieldsSession(...[
+        'id' => 'session-1',
+        'reference' => 'ORDER-1',
+        'money' => Money::minor(25000, 'USD'),
+        'gateway' => GatewayName::CybersourceUnifiedCheckout,
+        'origin' => 'https://shop.example.com',
+        'expiresAt' => new DateTimeImmutable('+15 minutes'),
+        'capture' => true,
+        'requirePayerAuth' => true,
+        'returnUrl' => 'https://shop.example.com/3ds/return',
+        ...$overrides,
+    ]);
+}
+
+/**
+ * Run a call and return the hosted fields refusal it raised, or null when it raised none.
+ */
+function hostedFieldsError(Closure $call): ?HostedFieldsError
+{
+    try {
+        $call();
+    } catch (HostedFieldsException $hostedFieldsException) {
+        return $hostedFieldsException->error;
+    }
+
+    return null;
 }
 
 /**

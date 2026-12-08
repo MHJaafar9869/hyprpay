@@ -1,0 +1,606 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hyprpay\Payments\Infrastructure\HostedFields;
+
+use DateTimeImmutable;
+use Hyprpay\Payments\Application\PaymentGatewayFactory;
+use Hyprpay\Payments\Domain\Command\ChargeRequest;
+use Hyprpay\Payments\Domain\Command\CheckoutSessionRequest;
+use Hyprpay\Payments\Domain\Command\HostedFieldsSessionRequest;
+use Hyprpay\Payments\Domain\Command\PayerAuthEnrollRequest;
+use Hyprpay\Payments\Domain\Command\PayerAuthSetupRequest;
+use Hyprpay\Payments\Domain\Command\ValidatePayerAuthRequest;
+use Hyprpay\Payments\Domain\Contract\EventDispatcher;
+use Hyprpay\Payments\Domain\Contract\PaymentGatewayInterface;
+use Hyprpay\Payments\Domain\Enum\GatewayName;
+use Hyprpay\Payments\Domain\Enum\HostedFieldsError;
+use Hyprpay\Payments\Domain\Enum\PaymentStatus;
+use Hyprpay\Payments\Domain\Event\HostedFieldsCharged;
+use Hyprpay\Payments\Domain\Event\PaymentCharged;
+use Hyprpay\Payments\Domain\Exception\GatewayRequestException;
+use Hyprpay\Payments\Domain\Exception\HostedFieldsException;
+use Hyprpay\Payments\Domain\Exception\UnsupportedOperationException;
+use Hyprpay\Payments\Domain\Result\CheckoutSession;
+use Hyprpay\Payments\Domain\Result\IssuedHostedFieldsSession;
+use Hyprpay\Payments\Domain\Result\PayerAuthResult;
+use Hyprpay\Payments\Domain\Result\PayerAuthSetupResult;
+use Hyprpay\Payments\Domain\Result\PaymentResult;
+use Hyprpay\Payments\Domain\ValueObject\BillingAddress;
+use Hyprpay\Payments\Domain\ValueObject\BrowserDeviceData;
+use Hyprpay\Payments\Domain\ValueObject\CybersourceEci;
+use Hyprpay\Payments\Domain\ValueObject\HostedFieldsSession;
+use Hyprpay\Payments\Infrastructure\Gateway\CybersourceUnifiedCheckout\CybersourceUnifiedCheckoutGateway;
+use Hyprpay\Payments\Infrastructure\Support\Value;
+use Illuminate\Contracts\Cache\Lock;
+use Illuminate\Contracts\Cache\LockProvider;
+use Illuminate\Contracts\Cache\Repository as CacheRepository;
+use InvalidArgumentException;
+use LogicException;
+use Throwable;
+
+/**
+ * Runs a hosted card fields payment: start the session, then 3-D Secure and the charge.
+ *
+ * The merchant's server calls {@see start()} to mint a session and its signed client token; the
+ * payer's browser then drives {@see context()}, {@see setupPayerAuth()},
+ * {@see enrollPayerAuth()}, {@see validatePayerAuth()}, and {@see pay()} through the package's
+ * hosted fields routes (or the application calls them directly with a verified session). Every
+ * amount, reference, and flag comes from the session, never from what the browser posts.
+ *
+ * Two rules make it safe to let a browser drive a charge:
+ *
+ *  - The only 3-D Secure proof a charge carries is the result this server itself received from
+ *    CyberSource during enrollment or validation, stored per session and per transient token
+ *    (keyed by a SHA-256 hash of the whole token). A result earned with one card never counts
+ *    for another, and cryptogram fields posted by the browser are never read.
+ *  - {@see pay()} runs at most once per session. It holds a cache lock while charging, uses the
+ *    session id as the gateway idempotency key, and stores the outcome so a retry replays it
+ *    instead of charging again. An outcome that is lost on the way back is stored and reported
+ *    as pending, never as failed, so the payer is not invited to pay twice.
+ *
+ * State lives in the injected cache, which must be shared between the web servers and support
+ * atomic locks. Only CyberSource Unified Checkout supports hosted fields; a session for any other
+ * gateway is refused with {@see UnsupportedOperationException}.
+ */
+final readonly class HostedFieldsCheckout
+{
+    private const KEY_PREFIX = 'hyprpay:hosted-fields:';
+
+    private const PAY_LOCK_SECONDS = 120;
+
+    private const OUTCOME_TTL_SECONDS = 86400;
+
+    private const PAYER_AUTH_AUTHENTICATED = 'authenticated';
+
+    private const PAYER_AUTH_CHALLENGE = 'challenge';
+
+    private const PAYER_AUTH_FAILED = 'failed';
+
+    /**
+     * CyberSource 3-D Secure result fields carried into the charge, keyed by the charge field
+     * they fill and valued by the result field they are read from. The ECI and the commerce
+     * indicator are handled separately.
+     */
+    private const CHARGE_AUTHENTICATION_FIELDS = [
+        'cavv' => 'cavv',
+        'xid' => 'xid',
+        'ucafAuthenticationData' => 'ucafAuthenticationData',
+        'ucafCollectionIndicator' => 'ucafCollectionIndicator',
+        'paresStatus' => 'paresStatus',
+        'veresEnrolled' => 'veresEnrolled',
+        'directoryServerTransactionId' => 'directoryServerTransactionId',
+        'paSpecificationVersion' => 'specificationVersion',
+        'authenticationTransactionId' => 'authenticationTransactionId',
+    ];
+
+    /**
+     * @param  PaymentGatewayFactory  $gateways  Builds the drivers the payment runs on.
+     * @param  HostedFieldsTokens  $tokens  Signs the session into the client token.
+     * @param  CacheRepository  $cache  Shared cache holding 3-D Secure results, pay outcomes, locks, and the origins with live sessions.
+     * @param  EventDispatcher|null  $events  Dispatcher for {@see HostedFieldsCharged}, or null to dispatch nothing.
+     * @param  int  $ttlSeconds  How long a session and its client token stay valid.
+     */
+    public function __construct(
+        private PaymentGatewayFactory $gateways,
+        private HostedFieldsTokens $tokens,
+        private CacheRepository $cache,
+        private ?EventDispatcher $events = null,
+        private int $ttlSeconds = 1800,
+    ) {}
+
+    /**
+     * Start a session: bind it to the page's origin, create its first capture context, and sign it.
+     *
+     * Called on the merchant's server. The returned client token and capture context go to the
+     * page ({@see IssuedHostedFieldsSession::toArray()}); the token is the only credential the
+     * browser ever holds, and the merchant's gateway credentials never leave the server. The
+     * origin is also remembered for the session's lifetime so the routes can answer the
+     * browser's CORS preflight, which carries no token, for that origin alone.
+     *
+     * @throws InvalidArgumentException When the reference is blank, the amount is not positive, or the origin is not a bare http(s) origin.
+     * @throws UnsupportedOperationException When the gateway is not CyberSource Unified Checkout.
+     */
+    public function start(HostedFieldsSessionRequest $request): IssuedHostedFieldsSession
+    {
+        $origin = HostedFieldsSession::normalizeOrigin($request->origin);
+
+        if ($origin === null) {
+            throw new InvalidArgumentException("Hosted fields need a bare http(s) origin such as https://shop.example.com, got '{$request->origin}'.");
+        }
+
+        if (blank($request->reference) || $request->money->minorAmount <= 0) {
+            throw new InvalidArgumentException('Hosted fields need an order reference and a positive amount.');
+        }
+
+        $session = new HostedFieldsSession(
+            id: bin2hex(random_bytes(16)),
+            reference: $request->reference,
+            money: $request->money,
+            gateway: $request->gateway,
+            origin: $origin,
+            expiresAt: new DateTimeImmutable('@'.(time() + $this->ttlSeconds)),
+            capture: $request->capture,
+            requirePayerAuth: $request->requirePayerAuth,
+            returnUrl: $request->returnUrl,
+        );
+
+        $captureContext = $this->context($session);
+
+        $this->cache->put($this->originKey($origin), true, $session->expiresAt);
+
+        return new IssuedHostedFieldsSession($session, $this->tokens->issue($session), $captureContext);
+    }
+
+    /**
+     * Whether a live session is bound to this origin, so its CORS preflight may be answered.
+     *
+     * A preflight request carries no client token, so the session cannot be checked; this is
+     * the narrowest answer available: an origin some unexpired session was started for.
+     *
+     * @param  string|null  $origin  The preflight request's `Origin` header.
+     */
+    public function allowsOrigin(?string $origin): bool
+    {
+        $normalized = HostedFieldsSession::normalizeOrigin($origin);
+
+        return $normalized !== null && $this->cache->has($this->originKey($normalized));
+    }
+
+    /**
+     * Create a fresh Microform capture context bound to the session's origin.
+     *
+     * A capture context is short-lived, so the page asks for a new one when it renders the fields
+     * rather than relying on the one {@see start()} returned.
+     *
+     * @throws UnsupportedOperationException When the session's gateway does not support hosted fields.
+     * @throws HostedFieldsException When the session has expired.
+     */
+    public function context(HostedFieldsSession $session): CheckoutSession
+    {
+        return $this->microform($session)->createMicroformSession(new CheckoutSessionRequest(
+            money: $session->money,
+            targetOrigins: [$session->origin],
+            orderReference: $session->reference,
+        ));
+    }
+
+    /**
+     * Prime 3-D Secure device data collection for the card behind the transient token.
+     *
+     * @param  string  $transientToken  Transient token Microform minted for the payer's card.
+     *
+     * @throws UnsupportedOperationException When the session's gateway does not support hosted fields.
+     * @throws HostedFieldsException When the session has expired.
+     */
+    public function setupPayerAuth(HostedFieldsSession $session, string $transientToken): PayerAuthSetupResult
+    {
+        return $this->gateway($session)->setupPayerAuth(new PayerAuthSetupRequest(
+            transientToken: $transientToken,
+            orderReference: $session->reference,
+        ));
+    }
+
+    /**
+     * Enroll the card in 3-D Secure for the session's amount, and keep the server's own result.
+     *
+     * A frictionless pass is stored as the proof {@see pay()} will use for this transient token; a
+     * pending challenge is stored with its authentication transaction id so
+     * {@see validatePayerAuth()} can finish it; a failure is stored as failed.
+     *
+     * @param  string  $transientToken  Transient token Microform minted for the payer's card.
+     * @param  string|null  $referenceId  Device data collection reference id from {@see setupPayerAuth()}.
+     * @param  BrowserDeviceData|null  $device  Browser device data for the issuer's risk assessment.
+     * @param  BillingAddress|null  $billTo  Payer-entered billing address; send the same one to {@see pay()}.
+     * @param  string|null  $deviceFingerprintId  Device fingerprint session id for fraud screening.
+     *
+     * @throws UnsupportedOperationException When the session's gateway does not support hosted fields.
+     * @throws HostedFieldsException When the session has expired.
+     */
+    public function enrollPayerAuth(
+        HostedFieldsSession $session,
+        string $transientToken,
+        ?string $referenceId = null,
+        ?BrowserDeviceData $device = null,
+        ?BillingAddress $billTo = null,
+        ?string $deviceFingerprintId = null,
+    ): PayerAuthResult {
+        $result = $this->gateway($session)->enrollPayerAuth(new PayerAuthEnrollRequest(
+            transientToken: $transientToken,
+            money: $session->money,
+            orderReference: $session->reference,
+            returnUrl: $session->returnUrl,
+            referenceId: $referenceId,
+            billTo: $billTo,
+            deviceFingerprintId: $deviceFingerprintId,
+            device: $device,
+        ));
+
+        $state = match (true) {
+            ! $result->success => self::PAYER_AUTH_FAILED,
+            $result->requiresChallenge() => self::PAYER_AUTH_CHALLENGE,
+            default => self::PAYER_AUTH_AUTHENTICATED,
+        };
+
+        $this->rememberPayerAuth($session, $transientToken, $state, $result, null);
+
+        return $result;
+    }
+
+    /**
+     * Finish a 3-D Secure challenge and keep the server's own result.
+     *
+     * The authentication transaction id is the one this server received when it enrolled this
+     * transient token; nothing the browser or the issuer's return page posts is read. A token
+     * that was never enrolled in this session is refused.
+     *
+     * @param  string  $transientToken  Transient token the challenge was started for.
+     *
+     * @throws HostedFieldsException When the session has expired or the token was not enrolled in this session.
+     * @throws UnsupportedOperationException When the session's gateway does not support hosted fields.
+     */
+    public function validatePayerAuth(HostedFieldsSession $session, string $transientToken): PayerAuthResult
+    {
+        $gateway = $this->gateway($session);
+        $authenticationTransactionId = Value::nullableString($this->payerAuthRecord($session, $transientToken)['authenticationTransactionId'] ?? null);
+
+        if ($authenticationTransactionId === null) {
+            throw HostedFieldsException::because(HostedFieldsError::PayerAuthRequired, 'Enroll this card in 3-D Secure before validating it.');
+        }
+
+        $result = $gateway->validatePayerAuth(new ValidatePayerAuthRequest(
+            authenticationTransactionId: $authenticationTransactionId,
+            money: $session->money,
+            transientToken: $transientToken,
+            orderReference: $session->reference,
+        ));
+
+        $state = $result->success ? self::PAYER_AUTH_AUTHENTICATED : self::PAYER_AUTH_FAILED;
+
+        $this->rememberPayerAuth($session, $transientToken, $state, $result, $authenticationTransactionId);
+
+        return $result;
+    }
+
+    /**
+     * Charge the session's amount to the card behind the transient token, at most once per session.
+     *
+     * Runs under a per-session lock; a second call while the first is charging is refused with
+     * {@see HostedFieldsError::InProgress}. Once a charge has an outcome, every later call
+     * replays it without touching the gateway, so a retried request or a double-submitted form
+     * cannot charge twice. A declined charge is an outcome too: retrying with another card needs
+     * a new session.
+     *
+     * The 3-D Secure proof is only the result stored for this transient token (see
+     * {@see enrollPayerAuth()} and {@see validatePayerAuth()}). With
+     * {@see HostedFieldsSession::$requirePayerAuth} on, a charge without a successful stored
+     * result is refused; with it off, a card that was never enrolled is charged without 3-D Secure,
+     * but one whose authentication failed or is still mid-challenge is still refused.
+     *
+     * The charge is sent with the session id as the idempotency key and merchant transaction id.
+     * When the gateway refuses the request outright (an HTTP 4xx other than 408) the outcome is
+     * failed. When the answer is lost (a timeout, a 5xx, or any other error once the request may
+     * have left) the outcome is {@see PaymentStatus::Pending}: reconcile it by the session id
+     * before taking another payment. The first outcome is announced with
+     * {@see HostedFieldsCharged}; the driver's own {@see PaymentCharged} still fires for an
+     * answered charge.
+     *
+     * @param  string  $transientToken  Transient token Microform minted for the payer's card.
+     * @param  BillingAddress|null  $billTo  Payer-entered billing address; the same one sent to {@see enrollPayerAuth()}.
+     * @param  string|null  $deviceFingerprintId  Device fingerprint session id for fraud screening.
+     *
+     * @throws HostedFieldsException When the session has expired, another charge is in flight, or the 3-D Secure proof is missing or failed.
+     * @throws UnsupportedOperationException When the session's gateway does not support hosted fields.
+     * @throws LogicException When the cache store cannot take locks.
+     */
+    public function pay(
+        HostedFieldsSession $session,
+        string $transientToken,
+        ?BillingAddress $billTo = null,
+        ?string $deviceFingerprintId = null,
+    ): PaymentResult {
+        $gateway = $this->gateway($session);
+        $lock = $this->payLock($session);
+
+        if (! $lock->get()) {
+            throw HostedFieldsException::because(HostedFieldsError::InProgress);
+        }
+
+        try {
+            return $this->storedOutcome($session)
+                ?? $this->charge($gateway, $session, $transientToken, $billTo, $deviceFingerprintId);
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Send the one charge a session is allowed, then store and announce its outcome.
+     */
+    private function charge(
+        PaymentGatewayInterface $gateway,
+        HostedFieldsSession $session,
+        string $transientToken,
+        ?BillingAddress $billTo,
+        ?string $deviceFingerprintId,
+    ): PaymentResult {
+        $proof = $this->payerAuthProof($session, $transientToken);
+
+        $result = $this->attemptCharge($gateway, new ChargeRequest(
+            transientToken: $transientToken,
+            money: $session->money,
+            capture: $session->capture,
+            orderReference: $session->reference,
+            billTo: $billTo,
+            consumerAuthentication: Value::array($proof['fields'] ?? null),
+            commerceIndicator: Value::nullableString($proof['commerceIndicator'] ?? null),
+            deviceFingerprintId: $deviceFingerprintId,
+            idempotencyKey: $session->id,
+            merchantTransactionId: $session->id,
+        ));
+
+        $this->cache->put($this->key($session, 'outcome'), [
+            'success' => $result->success,
+            'status' => $result->status->value,
+            'transactionId' => $result->transactionId,
+            'code' => $result->code,
+            'message' => $result->message,
+        ], self::OUTCOME_TTL_SECONDS);
+
+        $this->events?->dispatch(new HostedFieldsCharged(
+            gateway: $session->gateway,
+            sessionId: $session->id,
+            orderReference: $session->reference,
+            money: $session->money,
+            result: $result,
+        ));
+
+        return $result;
+    }
+
+    /**
+     * Run the charge, turning an exception into the outcome it implies.
+     *
+     * Every exception is caught on purpose: once the request may have reached the gateway, any
+     * failure (including one raised by a listener after the gateway answered) leaves the outcome
+     * unknown, and an unknown outcome must be reported as pending rather than surfacing as an
+     * error the payer would retry. Only a 4xx refusal other than 408 proves nothing was charged.
+     */
+    private function attemptCharge(PaymentGatewayInterface $gateway, ChargeRequest $request): PaymentResult
+    {
+        try {
+            return $gateway->charge($request);
+        } catch (Throwable $throwable) {
+            return $this->unansweredCharge($throwable);
+        }
+    }
+
+    /**
+     * The outcome a charge that threw stands for: failed when the gateway refused it, pending otherwise.
+     */
+    private function unansweredCharge(Throwable $throwable): PaymentResult
+    {
+        $refused = $throwable instanceof GatewayRequestException
+            && $throwable->status >= 400
+            && $throwable->status < 500
+            && $throwable->status !== 408;
+
+        if ($refused) {
+            return new PaymentResult(
+                success: false,
+                status: PaymentStatus::Failed,
+                code: Value::nullableString($throwable->response['reason'] ?? null),
+                message: Value::nullableString($throwable->response['message'] ?? null) ?? $throwable->getMessage(),
+            );
+        }
+
+        return new PaymentResult(
+            success: false,
+            status: PaymentStatus::Pending,
+            code: 'outcome_unknown',
+            message: $throwable->getMessage(),
+        );
+    }
+
+    /**
+     * The stored 3-D Secure proof for this transient token, as charge fields and a commerce indicator.
+     *
+     * @return array<string, mixed> `fields` and `commerceIndicator`, or empty to charge without 3-D Secure.
+     *
+     * @throws HostedFieldsException When the proof is required and missing, still mid-challenge, or failed.
+     */
+    private function payerAuthProof(HostedFieldsSession $session, string $transientToken): array
+    {
+        $record = $this->payerAuthRecord($session, $transientToken);
+
+        return match ($record['state'] ?? null) {
+            self::PAYER_AUTH_AUTHENTICATED => $record,
+            self::PAYER_AUTH_CHALLENGE => throw HostedFieldsException::because(HostedFieldsError::PayerAuthRequired, 'Finish the 3-D Secure challenge and validate it before paying.'),
+            self::PAYER_AUTH_FAILED => throw HostedFieldsException::because(HostedFieldsError::PayerAuthFailed),
+            default => $session->requirePayerAuth
+                ? throw HostedFieldsException::because(HostedFieldsError::PayerAuthRequired)
+                : [],
+        };
+    }
+
+    /**
+     * Store the server's own 3-D Secure result for this session and transient token.
+     *
+     * Only what the charge needs is kept: the state, the authentication transaction id, the
+     * cryptogram fields mapped to their charge names, and the commerce indicator. A validation
+     * answer that omits the authentication transaction id keeps the one from enrollment. The
+     * record expires with the session.
+     *
+     * @param  string|null  $fallbackTransactionId  Authentication transaction id to keep when the result carries none.
+     */
+    private function rememberPayerAuth(
+        HostedFieldsSession $session,
+        string $transientToken,
+        string $state,
+        PayerAuthResult $result,
+        ?string $fallbackTransactionId,
+    ): void {
+        $authenticationTransactionId = $result->authenticationTransactionId ?? $fallbackTransactionId;
+        $information = [...$result->consumerAuthenticationInformation, 'authenticationTransactionId' => $authenticationTransactionId];
+
+        $this->cache->put($this->payerAuthKey($session, $transientToken), [
+            'state' => $state,
+            'authenticationTransactionId' => $authenticationTransactionId,
+            'fields' => $this->chargeAuthenticationFields($information),
+            'commerceIndicator' => Value::nullableString($information['ecommerceIndicator'] ?? $information['indicator'] ?? null),
+        ], $session->expiresAt);
+    }
+
+    /**
+     * Map a CyberSource 3-D Secure result to the `consumerAuthenticationInformation` a charge sends.
+     *
+     * @param  array<string, mixed>  $information  The result's consumerAuthenticationInformation block.
+     * @return array<string, string>
+     */
+    private function chargeAuthenticationFields(array $information): array
+    {
+        $fields = array_map(
+            static fn (string $source): ?string => Value::nullableString($information[$source] ?? null),
+            self::CHARGE_AUTHENTICATION_FIELDS,
+        );
+
+        $fields['eciRaw'] = CybersourceEci::fromConsumerAuthentication($information)?->value;
+
+        return array_filter($fields, filled(...));
+    }
+
+    /**
+     * The stored 3-D Secure record for this session and transient token, or empty when there is none.
+     *
+     * @return array<string, mixed>
+     */
+    private function payerAuthRecord(HostedFieldsSession $session, string $transientToken): array
+    {
+        return Value::array($this->cache->get($this->payerAuthKey($session, $transientToken)));
+    }
+
+    /**
+     * The stored outcome of this session's charge, or null when it has not been charged.
+     */
+    private function storedOutcome(HostedFieldsSession $session): ?PaymentResult
+    {
+        $stored = Value::array($this->cache->get($this->key($session, 'outcome')));
+        $status = PaymentStatus::tryFrom(Value::string($stored['status'] ?? null));
+
+        if (! $status instanceof PaymentStatus) {
+            return null;
+        }
+
+        return new PaymentResult(
+            success: ($stored['success'] ?? false) === true,
+            status: $status,
+            transactionId: Value::nullableString($stored['transactionId'] ?? null),
+            code: Value::nullableString($stored['code'] ?? null),
+            message: Value::nullableString($stored['message'] ?? null),
+        );
+    }
+
+    /**
+     * The lock that serialises charges for one session.
+     *
+     * @throws LogicException When the cache store cannot take locks.
+     */
+    private function payLock(HostedFieldsSession $session): Lock
+    {
+        $store = $this->cache->getStore();
+
+        if (! $store instanceof LockProvider) {
+            throw new LogicException('Hosted fields need a cache store that supports atomic locks.');
+        }
+
+        return $store->lock($this->key($session, 'pay'), self::PAY_LOCK_SECONDS);
+    }
+
+    /**
+     * The decorated driver for the session's gateway, after checking the session can be used.
+     *
+     * @throws UnsupportedOperationException When the gateway does not support hosted fields.
+     * @throws HostedFieldsException When the session has expired.
+     */
+    private function gateway(HostedFieldsSession $session): PaymentGatewayInterface
+    {
+        $this->guard($session);
+
+        return $this->gateways->make($session->gateway);
+    }
+
+    /**
+     * The bare CyberSource driver, for the Microform call the decorators do not proxy.
+     *
+     * @throws UnsupportedOperationException When the gateway does not support hosted fields.
+     * @throws HostedFieldsException When the session has expired.
+     */
+    private function microform(HostedFieldsSession $session): CybersourceUnifiedCheckoutGateway
+    {
+        $this->guard($session);
+
+        return $this->gateways->cybersource();
+    }
+
+    /**
+     * Refuse a session whose gateway cannot run hosted fields, or which has expired.
+     *
+     * @throws UnsupportedOperationException When the gateway does not support hosted fields.
+     * @throws HostedFieldsException When the session has expired.
+     */
+    private function guard(HostedFieldsSession $session): void
+    {
+        if ($session->gateway !== GatewayName::CybersourceUnifiedCheckout) {
+            throw UnsupportedOperationException::forOperation($session->gateway, 'hosted fields');
+        }
+
+        if ($session->isExpired()) {
+            throw HostedFieldsException::because(HostedFieldsError::SessionExpired);
+        }
+    }
+
+    /**
+     * The cache key of the 3-D Secure record for a session and the SHA-256 hash of the whole transient token.
+     */
+    private function payerAuthKey(HostedFieldsSession $session, string $transientToken): string
+    {
+        return $this->key($session, 'payer-auth:'.hash('sha256', $transientToken));
+    }
+
+    /**
+     * The cache key of one piece of a session's state.
+     */
+    private function key(HostedFieldsSession $session, string $suffix): string
+    {
+        return self::KEY_PREFIX.$session->id.':'.$suffix;
+    }
+
+    /**
+     * The cache key marking an origin as bound to a live session.
+     */
+    private function originKey(string $origin): string
+    {
+        return self::KEY_PREFIX.'origin:'.hash('sha256', $origin);
+    }
+}

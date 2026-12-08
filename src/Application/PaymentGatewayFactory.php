@@ -64,7 +64,7 @@ final readonly class PaymentGatewayFactory
         $resolved = $credentials ?? $this->credentialResolver->resolve($gateway);
 
         $driver = match ($gateway) {
-            GatewayName::CybersourceUnifiedCheckout => new CybersourceUnifiedCheckoutGateway($resolved, $this->http, $this->events),
+            GatewayName::CybersourceUnifiedCheckout => $this->cybersource($resolved),
             GatewayName::Fawry => new FawryGateway($resolved, $this->http),
             GatewayName::Paymob => new PaymobGateway($resolved, $this->http),
             GatewayName::Paylink => new PaylinkGateway($resolved, $this->http),
@@ -85,6 +85,25 @@ final readonly class PaymentGatewayFactory
         }
 
         return $driver;
+    }
+
+    /**
+     * Build the bare CyberSource driver, without the event-dispatching or logging decorators.
+     *
+     * The decorators proxy only {@see PaymentGatewayInterface}, so the CyberSource-specific
+     * operations (Microform sessions, subscriptions, reporting, the vault lifecycle) are reached
+     * on the concrete driver this returns. It still receives the factory's dispatcher, so the
+     * events the driver raises itself (a rejected 3-D Secure ECI) keep firing.
+     *
+     * @param  GatewayCredentials|null  $credentials  Explicit credentials, or null to resolve them from configuration.
+     */
+    public function cybersource(?GatewayCredentials $credentials = null): CybersourceUnifiedCheckoutGateway
+    {
+        return new CybersourceUnifiedCheckoutGateway(
+            $credentials ?? $this->credentialResolver->resolve(GatewayName::CybersourceUnifiedCheckout),
+            $this->http,
+            $this->events,
+        );
     }
 
     /**

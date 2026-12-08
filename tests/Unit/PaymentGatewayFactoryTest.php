@@ -12,6 +12,7 @@ use Hyprpay\Payments\Infrastructure\Gateway\EventDispatchingGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\LoggingGateway;
 use Hyprpay\Payments\Infrastructure\Gateway\Mpgs\MpgsGateway;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
+use Psr\Log\NullLogger;
 
 it('builds the CyberSource driver from explicit credentials without touching the resolver', function (): void {
     $resolver = recordingResolver(testCredentials());
@@ -70,4 +71,12 @@ it('wraps the driver in a logging decorator when a logger is supplied', function
 
     expect($factory->make(GatewayName::CybersourceUnifiedCheckout, testCredentials()))
         ->toBeInstanceOf(LoggingGateway::class);
+});
+
+it('builds the bare CyberSource driver for its own operations even when decorators are configured', function (): void {
+    $resolver = recordingResolver(testCredentials());
+    $factory = new PaymentGatewayFactory(new FakeHttpClient, $resolver, new RecordingEventDispatcher, new NullLogger);
+
+    expect($factory->cybersource())->toBeInstanceOf(CybersourceUnifiedCheckoutGateway::class)
+        ->and($resolver->called)->toBeTrue();
 });

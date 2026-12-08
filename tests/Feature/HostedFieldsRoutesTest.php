@@ -1,0 +1,349 @@
+<?php
+
+declare(strict_types=1);
+
+use Hyprpay\Payments\Application\PaymentGatewayFactory;
+use Hyprpay\Payments\Domain\Command\HostedFieldsSessionRequest;
+use Hyprpay\Payments\Domain\Contract\HttpClient;
+use Hyprpay\Payments\Domain\Http\HttpRequest;
+use Hyprpay\Payments\Domain\Http\HttpResponse;
+use Hyprpay\Payments\Domain\ValueObject\Money;
+use Hyprpay\Payments\Infrastructure\GatewayServiceProvider;
+use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
+use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
+use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
+use Hyprpay\Payments\Infrastructure\Http\Middleware\AuthenticateHostedFieldsSession;
+use Hyprpay\Payments\Tests\Support\ArrayConfig;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\Repository;
+use Illuminate\Container\Container;
+use Illuminate\Contracts\Config\Repository as ConfigRepository;
+use Illuminate\Events\Dispatcher;
+use Illuminate\Http\Request;
+use Illuminate\Routing\Router;
+use Illuminate\Support\Facades\Facade;
+use Symfony\Component\HttpFoundation\Response;
+
+afterEach(function (): void {
+    Facade::clearResolvedInstances();
+    Facade::setFacadeApplication(null);
+    Container::setInstance();
+});
+
+/**
+ * Boot the service provider into a bare container and return its router and container.
+ *
+ * Only boot() runs: it reads the configuration and mounts the routes, which is all these tests
+ * need, while register() wants a full Laravel application (paths, log manager).
+ *
+ * @param  array<string, mixed>  $gatewayConfig  The `gateway` configuration array.
+ * @return array{0: Router, 1: Container}
+ */
+function bootHostedFieldsRoutes(array $gatewayConfig): array
+{
+    $app = new class extends Container
+    {
+        /**
+         * The provider skips its console-only work outside the console.
+         */
+        public function runningInConsole(): bool
+        {
+            return false;
+        }
+    };
+
+    Container::setInstance($app);
+    Facade::clearResolvedInstances();
+    Facade::setFacadeApplication($app);
+
+    $router = new Router(new Dispatcher($app), $app);
+    $app->instance('router', $router);
+    $app->instance(ConfigRepository::class, new ArrayConfig(['gateway' => $gatewayConfig]));
+
+    (new GatewayServiceProvider($app))->boot();
+    $router->getRoutes()->refreshNameLookups();
+
+    return [$router, $app];
+}
+
+/**
+ * Mount the hosted fields routes (no host middleware) over a checkout driven by the given client.
+ *
+ * @return array{0: Router, 1: HostedFieldsCheckout}
+ */
+function hostedFieldsRoutes(HttpClient $http): array
+{
+    [$router, $app] = bootHostedFieldsRoutes(['hosted_fields' => ['routes' => ['enabled' => true, 'middleware' => []]]]);
+
+    $tokens = new HostedFieldsTokens('test-secret');
+    $checkout = new HostedFieldsCheckout(
+        new PaymentGatewayFactory($http, recordingResolver(testCredentials())),
+        $tokens,
+        new Repository(new ArrayStore),
+    );
+
+    $app->instance(HostedFieldsTokens::class, $tokens);
+    $app->instance(HostedFieldsCheckout::class, $checkout);
+
+    return [$router, $checkout];
+}
+
+/**
+ * Start a session for ORDER-1 (250.00 USD) on https://shop.example.com, answering the capture context call.
+ *
+ * @param  bool  $requirePayerAuth  Whether the charge needs a 3-D Secure result.
+ */
+function startHostedFieldsSession(HostedFieldsCheckout $checkout, FakeHttpClient $http, bool $requirePayerAuth = true): string
+{
+    $http->queueBody(fakeJwt(['ctx' => [['data' => ['clientLibrary' => 'https://lib.test/microform.js']]]]));
+
+    return $checkout->start(new HostedFieldsSessionRequest(
+        reference: 'ORDER-1',
+        money: Money::minor(25000, 'USD'),
+        origin: 'https://shop.example.com',
+        requirePayerAuth: $requirePayerAuth,
+    ))->clientToken;
+}
+
+/**
+ * Send a request through the router the way the HTTP kernel would.
+ *
+ * @param  array<string, mixed>  $body  JSON body.
+ * @param  array<string, string>  $headers  Request headers.
+ */
+function callHostedFields(Router $router, string $method, string $path, array $body = [], array $headers = []): Response
+{
+    $server = ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'];
+
+    foreach ($headers as $name => $value) {
+        $server['HTTP_'.strtoupper(str_replace('-', '_', $name))] = $value;
+    }
+
+    $request = Request::create('/hyprpay/hosted-fields'.$path, $method, server: $server, content: (string) json_encode($body));
+    Container::getInstance()->instance('request', $request);
+    Container::getInstance()->instance(Request::class, $request);
+
+    return $router->dispatch($request);
+}
+
+/**
+ * Decode a JSON response body.
+ *
+ * @return array<string, mixed>
+ */
+function hostedFieldsJson(Response $response): array
+{
+    return json_decode((string) $response->getContent(), true) ?? [];
+}
+
+/**
+ * Count the charge requests a client recorded.
+ */
+function hostedFieldsChargeCount(FakeHttpClient $http): int
+{
+    return count(array_filter(
+        $http->recorded(),
+        static fn (HttpRequest $request): bool => str_ends_with($request->url, '/pts/v2/payments'),
+    ));
+}
+
+it('ships with the hosted fields routes switched off', function (): void {
+    $config = (string) file_get_contents(__DIR__.'/../../config/gateway.php');
+
+    expect($config)->toContain("'enabled' => (bool) env('GATEWAY_HOSTED_FIELDS_ROUTES', false)");
+});
+
+it('mounts no hosted fields routes unless they are enabled', function (array $gatewayConfig): void {
+    [$router] = bootHostedFieldsRoutes($gatewayConfig);
+
+    expect($router->getRoutes()->getByName('hyprpay.hosted-fields.pay'))->toBeNull()
+        ->and($router->getRoutes()->count())->toBe(0);
+})->with([
+    'no hosted fields configuration' => [[]],
+    'routes switched off' => [['hosted_fields' => ['routes' => ['enabled' => false, 'middleware' => []]]]],
+]);
+
+it('mounts the hosted fields routes under the configured prefix behind the host middleware and the session check', function (): void {
+    [$router] = bootHostedFieldsRoutes(['hosted_fields' => ['routes' => [
+        'enabled' => true,
+        'prefix' => 'checkout/fields',
+        'middleware' => ['throttle:30,1'],
+    ]]]);
+
+    $pay = $router->getRoutes()->getByName('hyprpay.hosted-fields.pay');
+
+    expect($pay?->uri())->toBe('checkout/fields/pay')
+        ->and($pay?->methods())->toBe(['POST'])
+        ->and($pay?->middleware())->toBe(['throttle:30,1', AuthenticateHostedFieldsSession::class])
+        ->and($router->getRoutes()->getByName('hyprpay.hosted-fields.context'))->not->toBeNull()
+        ->and($router->getRoutes()->getByName('hyprpay.hosted-fields.payer-auth.setup'))->not->toBeNull()
+        ->and($router->getRoutes()->getByName('hyprpay.hosted-fields.payer-auth.enroll'))->not->toBeNull()
+        ->and($router->getRoutes()->getByName('hyprpay.hosted-fields.payer-auth.validate'))->not->toBeNull();
+});
+
+it('answers a CORS preflight for the bound origin only', function (): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    startHostedFieldsSession($checkout, $http);
+
+    $allowed = callHostedFields($router, 'OPTIONS', '/pay', headers: ['Origin' => 'https://shop.example.com', 'Access-Control-Request-Method' => 'POST']);
+    $refused = callHostedFields($router, 'OPTIONS', '/pay', headers: ['Origin' => 'https://evil.example.com', 'Access-Control-Request-Method' => 'POST']);
+
+    expect($allowed->getStatusCode())->toBe(204)
+        ->and($allowed->headers->get('Access-Control-Allow-Origin'))->toBe('https://shop.example.com')
+        ->and($allowed->headers->get('Access-Control-Allow-Methods'))->toBe('POST')
+        ->and($allowed->headers->get('Access-Control-Allow-Headers'))->toContain('Authorization')
+        ->and($allowed->headers->has('Access-Control-Allow-Credentials'))->toBeFalse()
+        ->and($refused->getStatusCode())->toBe(403)
+        ->and($refused->headers->has('Access-Control-Allow-Origin'))->toBeFalse();
+});
+
+it('lets only the bound origin call with the client token, and read the answer', function (): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $http);
+    $http->queueBody(fakeJwt(['ctx' => [['data' => ['clientLibrary' => 'https://lib.test/microform.js']]]]));
+
+    $allowed = callHostedFields($router, 'POST', '/context', headers: ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"]);
+    $refused = callHostedFields($router, 'POST', '/context', headers: ['Origin' => 'https://evil.example.com', 'Authorization' => "Bearer {$token}"]);
+
+    expect($allowed->getStatusCode())->toBe(200)
+        ->and($allowed->headers->get('Access-Control-Allow-Origin'))->toBe('https://shop.example.com')
+        ->and($allowed->headers->get('Vary'))->toContain('Origin')
+        ->and(hostedFieldsJson($allowed)['data']['client_library'])->toBe('https://lib.test/microform.js')
+        ->and($refused->getStatusCode())->toBe(403)
+        ->and(hostedFieldsJson($refused)['code'])->toBe('origin_not_allowed')
+        ->and($refused->headers->has('Access-Control-Allow-Origin'))->toBeFalse();
+});
+
+it('refuses a call without a valid client token, readably for the bound origin', function (?string $authorization): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    startHostedFieldsSession($checkout, $http);
+
+    $response = callHostedFields($router, 'POST', '/pay', ['transient_token' => 'card'], array_filter([
+        'Origin' => 'https://shop.example.com',
+        'Authorization' => $authorization,
+    ]));
+
+    expect($response->getStatusCode())->toBe(401)
+        ->and(hostedFieldsJson($response)['code'])->toBe('session_invalid')
+        ->and($response->headers->get('Access-Control-Allow-Origin'))->toBe('https://shop.example.com')
+        ->and(hostedFieldsChargeCount($http))->toBe(0);
+})->with([
+    'no header' => null,
+    'a forged token' => 'Bearer not.a.token',
+]);
+
+it('takes the amount and reference from the token and the 3-D Secure proof from the server, never the body', function (): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $http);
+    $headers = ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"];
+    $card = fakeJwt(['jti' => 'card-1']);
+    $http->queueJson(['status' => 'AUTHENTICATION_SUCCESSFUL', 'consumerAuthenticationInformation' => ['authenticationTransactionId' => 'auth-1', 'cavv' => 'SERVER-CAVV', 'eciRaw' => '05', 'ecommerceIndicator' => 'vbv']])
+        ->queueJson(['id' => 'txn-1', 'status' => 'AUTHORIZED']);
+
+    $enrolled = callHostedFields($router, 'POST', '/payer-auth/enroll', ['transient_token' => $card, 'device' => ['screen_width' => 1280]], $headers);
+    $paid = callHostedFields($router, 'POST', '/pay', [
+        'transient_token' => $card,
+        'amount' => 1,
+        'currency' => 'EGP',
+        'reference' => 'ORDER-EVIL',
+        'cavv' => 'BROWSER-CAVV',
+        'eci' => '05',
+        'pares_status' => 'Y',
+        'consumer_authentication' => ['cavv' => 'BROWSER-CAVV', 'eciRaw' => '05'],
+    ], $headers);
+
+    $charge = json_decode((string) $http->lastRequest()?->body, true);
+
+    expect(hostedFieldsJson($enrolled)['data'])->toMatchArray(['authenticated' => true, 'challenge_required' => false])
+        ->and(hostedFieldsJson($enrolled)['data'])->not->toHaveKey('cavv')
+        ->and($paid->getStatusCode())->toBe(200)
+        ->and(hostedFieldsJson($paid))->toMatchArray(['success' => true])
+        ->and(hostedFieldsJson($paid)['data'])->toMatchArray(['status' => 'authorized', 'pending' => false, 'reference' => 'ORDER-1', 'transaction_id' => 'txn-1'])
+        ->and($charge['orderInformation']['amountDetails'])->toBe(['totalAmount' => '250.00', 'currency' => 'USD'])
+        ->and($charge['clientReferenceInformation']['code'])->toBe('ORDER-1')
+        ->and($charge['consumerAuthenticationInformation']['cavv'])->toBe('SERVER-CAVV');
+});
+
+it('ignores 3-D Secure fields posted by the browser when the server holds no result', function (): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $http);
+
+    $response = callHostedFields($router, 'POST', '/pay', [
+        'transient_token' => fakeJwt(['jti' => 'card-1']),
+        'cavv' => 'BROWSER-CAVV',
+        'eci' => '05',
+        'consumer_authentication' => ['cavv' => 'BROWSER-CAVV', 'eciRaw' => '05', 'paresStatus' => 'Y'],
+    ], ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"]);
+
+    expect($response->getStatusCode())->toBe(409)
+        ->and(hostedFieldsJson($response)['code'])->toBe('payer_auth_required')
+        ->and(hostedFieldsChargeCount($http))->toBe(0);
+});
+
+it('answers a charge whose outcome was lost as pending, and a retry with the same answer', function (): void {
+    $answers = new FakeHttpClient;
+    $http = new class($answers) implements HttpClient
+    {
+        public function __construct(private readonly FakeHttpClient $answers) {}
+
+        /**
+         * Answer from the queue, except that the charge never comes back.
+         */
+        public function send(HttpRequest $request): HttpResponse
+        {
+            if (str_ends_with($request->url, '/pts/v2/payments')) {
+                throw new RuntimeException('Operation timed out');
+            }
+
+            return $this->answers->send($request);
+        }
+    };
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $answers, requirePayerAuth: false);
+    $headers = ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"];
+
+    $first = callHostedFields($router, 'POST', '/pay', ['transient_token' => fakeJwt(['jti' => 'card-1'])], $headers);
+    $retry = callHostedFields($router, 'POST', '/pay', ['transient_token' => fakeJwt(['jti' => 'card-1'])], $headers);
+
+    expect($first->getStatusCode())->toBe(202)
+        ->and(hostedFieldsJson($first))->toMatchArray(['success' => false, 'code' => 'payment_pending'])
+        ->and(hostedFieldsJson($first)['data']['pending'])->toBeTrue()
+        ->and(hostedFieldsJson($first)['data']['message'])->not->toContain('timed out')
+        ->and($retry->getStatusCode())->toBe(202)
+        ->and(hostedFieldsJson($retry)['code'])->toBe('payment_pending');
+});
+
+it('answers a declined charge with 402 and its reason', function (): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $http, requirePayerAuth: false);
+    $http->queueJson(['id' => 'txn-9', 'status' => 'DECLINED', 'errorInformation' => ['reason' => 'INSUFFICIENT_FUND', 'message' => 'Decline - Insufficient funds in the account.']], 201);
+
+    $response = callHostedFields($router, 'POST', '/pay', ['transient_token' => fakeJwt(['jti' => 'card-1'])], ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"]);
+
+    expect($response->getStatusCode())->toBe(402)
+        ->and(hostedFieldsJson($response))->toMatchArray(['success' => false, 'code' => 'payment_declined'])
+        ->and(hostedFieldsJson($response)['data'])->toMatchArray(['status' => 'declined', 'reason_code' => 'INSUFFICIENT_FUND']);
+});
+
+it('refuses a malformed body with invalid_request and names the field', function (array $body, string $field): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $http);
+
+    $response = callHostedFields($router, 'POST', '/payer-auth/enroll', $body, ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"]);
+
+    expect($response->getStatusCode())->toBe(422)
+        ->and(hostedFieldsJson($response)['code'])->toBe('invalid_request')
+        ->and(hostedFieldsJson($response)['message'])->toContain($field);
+})->with([
+    'no transient token' => [[], 'transient_token'],
+    'a non-string transient token' => [['transient_token' => ['x']], 'transient_token'],
+    'a non-object bill_to' => [['transient_token' => 'card', 'bill_to' => 'Main St'], 'bill_to'],
+    'a non-integer screen width' => [['transient_token' => 'card', 'device' => ['screen_width' => '1280']], 'device.screen_width'],
+]);
