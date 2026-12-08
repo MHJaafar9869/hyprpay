@@ -578,3 +578,40 @@ it('records one captured payment for the partial captures of a hold the store ne
     expect(dbLedger($connection))->toBe(['auth_1 captured 10000'])
         ->and(dbInvoice($connection, 'ORD-H'))->toBe('captured paid 6000');
 });
+
+it('marks a ledger row released only when the void or reversal released all of it', function (array $records, string $ledger): void {
+    [$write, , $connection] = databaseActivityStore();
+
+    foreach ($records as $record) {
+        $write->record($record);
+    }
+
+    expect(dbLedger($connection))->toBe([$ledger]);
+})->with([
+    'a hold reversed in full' => [fn (): array => [
+        dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000),
+        dbLedgerRecord('AuthorizationReversed', PaymentStatus::Reversed, 'rev_1', 'auth_1', 10000),
+    ], 'auth_1 reversed 10000'],
+    'a hold voided with no amount given' => [fn (): array => [
+        dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000),
+        dbLedgerRecord('PaymentVoided', PaymentStatus::Voided, 'void_1', 'auth_1', null),
+    ], 'auth_1 voided 10000'],
+    'part of a hold reversed' => [fn (): array => [
+        dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000),
+        dbLedgerRecord('AuthorizationReversed', PaymentStatus::Reversed, 'rev_1', 'auth_1', 3000),
+    ], 'auth_1 authorized 10000'],
+    'the rest of a partly captured hold reversed' => [fn (): array => [
+        dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000),
+        dbLedgerRecord('PaymentCaptured', PaymentStatus::Captured, 'cap_1', 'auth_1', 6000),
+        dbLedgerRecord('AuthorizationReversed', PaymentStatus::Reversed, 'rev_1', 'auth_1', 4000),
+    ], 'auth_1 captured 6000'],
+    'the rest of a partly captured hold voided' => [fn (): array => [
+        dbLedgerRecord('PaymentCharged', PaymentStatus::Authorized, 'auth_1', null, 10000),
+        dbLedgerRecord('PaymentCaptured', PaymentStatus::Captured, 'cap_1', 'auth_1', 6000),
+        dbLedgerRecord('PaymentVoided', PaymentStatus::Voided, 'void_1', 'auth_1', null),
+    ], 'auth_1 captured 6000'],
+    'a sale captured in one step and voided' => [fn (): array => [
+        dbLedgerRecord('PaymentCharged', PaymentStatus::Captured, 'sale_1', null, 10000),
+        dbLedgerRecord('PaymentVoided', PaymentStatus::Voided, 'void_1', 'sale_1', null),
+    ], 'sale_1 voided 10000'],
+]);
