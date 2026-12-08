@@ -748,7 +748,8 @@ it('records one dashboard row per hosted fields charge, and marks the order paid
     'an authorized charge' => [fn (): HttpResponse => new HttpResponse(201, (string) json_encode(['id' => 'txn-1', 'status' => 'AUTHORIZED'])), 'PaymentCharged', PaymentStatus::Authorized, true],
     'a charge the gateway gave no outcome for' => [fn (): HttpResponse => new HttpResponse(504, ''), 'PaymentCharged', PaymentStatus::Pending, false],
     'a charge refused with an error' => [fn (): HttpResponse => new HttpResponse(400, (string) json_encode(['status' => 'INVALID_REQUEST', 'reason' => 'MISSING_FIELD'])), 'HostedFieldsCharged', PaymentStatus::Failed, false],
-    'a charge whose error leaves the outcome unknown' => [fn (): HttpResponse => new HttpResponse(409, (string) json_encode(['status' => 'CONFLICT'])), 'HostedFieldsCharged', PaymentStatus::Pending, false],
+    'a charge the gateway answered as a duplicate' => [fn (): HttpResponse => new HttpResponse(409, (string) json_encode(['status' => 'CONFLICT'])), 'PaymentCharged', PaymentStatus::Pending, false],
+    'a charge whose error leaves the outcome unknown' => [fn (): HttpResponse => new HttpResponse(429, (string) json_encode(['status' => 'TOO_MANY_REQUESTS'])), 'HostedFieldsCharged', PaymentStatus::Pending, false],
 ]);
 
 it('reports a server error from the gateway as pending, not failed', function (): void {
