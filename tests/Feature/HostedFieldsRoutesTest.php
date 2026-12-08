@@ -342,6 +342,40 @@ it('answers a charge whose outcome was lost as pending, and a retry with the sam
         ->and(hostedFieldsJson($retry)['code'])->toBe('payment_pending');
 });
 
+it('answers a charge the gateway gave no outcome for with 202 payment_pending, never as declined or failed', function (): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $http, requirePayerAuth: false);
+    $headers = ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"];
+    $http->queueBody('', 504);
+
+    $first = callHostedFields($router, 'POST', '/pay', ['transient_token' => fakeJwt(['jti' => 'card-1'])], $headers);
+    $retry = callHostedFields($router, 'POST', '/pay', ['transient_token' => fakeJwt(['jti' => 'card-1'])], $headers);
+
+    expect($first->getStatusCode())->toBe(202)
+        ->and(hostedFieldsJson($first))->toMatchArray(['success' => false, 'code' => 'payment_pending'])
+        ->and(hostedFieldsJson($first)['data'])->toMatchArray(['status' => 'pending', 'pending' => true, 'reason_code' => null])
+        ->and((string) $first->getContent())->not->toContain('CyberSource')
+        ->and($retry->getStatusCode())->toBe(202)
+        ->and(hostedFieldsJson($retry)['code'])->toBe('payment_pending')
+        ->and(hostedFieldsChargeCount($http))->toBe(1);
+});
+
+it('answers a charge refused for the merchant credentials as failed, with no reason code or gateway text', function (): void {
+    $http = new FakeHttpClient;
+    [$router, $checkout] = hostedFieldsRoutes($http);
+    $token = startHostedFieldsSession($checkout, $http, requirePayerAuth: false);
+    $http->queueJson(['status' => 'FORBIDDEN', 'reason' => 'NOT_AUTHORIZED', 'message' => 'The merchant is not enabled for this operation'], 403);
+
+    $response = callHostedFields($router, 'POST', '/pay', ['transient_token' => fakeJwt(['jti' => 'card-1'])], ['Origin' => 'https://shop.example.com', 'Authorization' => "Bearer {$token}"]);
+
+    expect($response->getStatusCode())->toBe(402)
+        ->and(hostedFieldsJson($response))->toMatchArray(['success' => false, 'code' => 'payment_failed'])
+        ->and(hostedFieldsJson($response)['data'])->toMatchArray(['status' => 'failed', 'pending' => false, 'reason_code' => null, 'message' => 'The payment did not go through.'])
+        ->and((string) $response->getContent())->not->toContain('NOT_AUTHORIZED')
+        ->and((string) $response->getContent())->not->toContain('merchant');
+});
+
 it('answers a declined charge with 402 and its reason', function (): void {
     $http = new FakeHttpClient;
     [$router, $checkout] = hostedFieldsRoutes($http);

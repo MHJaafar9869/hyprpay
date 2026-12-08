@@ -56,9 +56,10 @@ final readonly class RecordingPaymentEventListener
      *
      * A {@see HostedFieldsCharged} whose charge the driver answered is skipped: the
      * {@see PaymentCharged} dispatched for the same charge already recorded it, and the store
-     * appends a row (and a payment, when successful) for every record it is given, so recording
-     * both would count the charge twice. One the driver did not answer (its answer was lost, or
-     * the request was refused with an error) has no PaymentCharged, so it is recorded.
+     * appends a row (and a payment, when it took the money) for every record it is given, so
+     * recording both would count the charge twice. A charge the gateway gave no outcome for is
+     * answered too: the driver returns it as Pending, which never marks the order paid. One the
+     * driver did not answer (it raised an error) has no PaymentCharged, so it is recorded.
      */
     public function handle(PaymentEvent $event): void
     {

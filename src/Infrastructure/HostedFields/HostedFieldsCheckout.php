@@ -88,10 +88,12 @@ final readonly class HostedFieldsCheckout
     /**
      * HTTP statuses that prove the gateway refused a charge without processing it.
      *
-     * A 400 proves it too, except when its reason is {@see DUPLICATE_REQUEST}. Every other status
-     * (409, 408, 429, a 5xx) leaves the outcome unclear.
+     * A 400 proves it too, except when its reason is {@see DUPLICATE_REQUEST}, and so does a 401
+     * or 403, which refuses the merchant's own credentials
+     * ({@see GatewayRequestException::isMerchantCredentialFailure()}) and is handled on its own.
+     * Every other status (409, 408, 429, a 5xx) leaves the outcome unclear.
      */
-    private const REFUSED_STATUSES = [401, 403, 404, 422];
+    private const REFUSED_STATUSES = [404, 422];
 
     /**
      * The 400 reason CyberSource gives for a request it has already seen, whose outcome is the earlier one's.
@@ -129,7 +131,7 @@ final readonly class HostedFieldsCheckout
      * @param  int  $ttlSeconds  How long a session and its client token stay valid, at most {@see MAX_TTL_SECONDS}.
      * @param  int  $payLockSeconds  How long a charge may hold the session's pay lock: longer than the transport can take to answer, retries included.
      * @param  int  $maxEnrollments  How many 3-D Secure enrollments one session may start.
-     * @param  LoggerInterface|null  $logger  Logger for what the checkout handles instead of throwing (an error raised by the charge, a listener that fails on a charge event), or null to log nothing.
+     * @param  LoggerInterface|null  $logger  Logger for what the checkout handles instead of throwing (an error raised by the charge, a charge with no known outcome, a listener that fails on a charge event), or null to log nothing.
      */
     public function __construct(
         private PaymentGatewayFactory $gateways,
@@ -345,13 +347,18 @@ final readonly class HostedFieldsCheckout
      * refused.
      *
      * The charge is sent with the session id as the idempotency key and merchant transaction id.
-     * When the gateway refuses the request outright (HTTP 401, 403, 404, 422, or a 400 other than
-     * a duplicate request) the outcome is failed. Any other error, including a 409 or a duplicate
-     * request, a timeout, a 429, or a 5xx, leaves the answer unknown and the outcome is
-     * {@see PaymentStatus::Pending}: settle it before taking another payment, by looking it up
-     * with the order reference or by a timeout void or reversal keyed on the session id. Once the
-     * outcome is stored, the 3-D Secure record of the card that paid is deleted, so its
-     * cryptogram is not kept past its one use.
+     * A charge the gateway gave no outcome for (its answer was lost, or CyberSource said it timed
+     * out) comes back from the driver as {@see PaymentStatus::Pending} with
+     * {@see PaymentResult::$outcomeUnknown} set, and is stored, logged, and replayed as such. A
+     * charge that raises an error is failed only when the gateway refused it outright: HTTP 404,
+     * 422, a 400 other than a duplicate request, or a 401 or 403 refusing the merchant's own
+     * credentials, which is logged as a configuration error. Any other error, including a 409 or
+     * a duplicate request, a 429, a 5xx the driver does not read as an unknown outcome, or a
+     * connection failure, leaves the answer unknown, and the outcome is pending with the outcome
+     * unknown too. Settle a pending outcome before taking another payment, by looking it up with the
+     * order reference or by a timeout void or reversal keyed on the session id. Once the outcome
+     * is stored, the 3-D Secure record of the card that paid is deleted, so its cryptogram is
+     * not kept past its one use.
      *
      * The charge runs on a driver that dispatches no events, so no listener can turn it into an
      * error. Once the outcome is stored, the checkout dispatches {@see PaymentCharged} (when the
@@ -391,11 +398,13 @@ final readonly class HostedFieldsCheckout
     /**
      * Send the one charge a session is allowed, then store and announce its outcome.
      *
-     * The charge goes through a driver built without the event decorator. Every exception it
-     * raises is caught on purpose: once the request may have reached the gateway, a failure
-     * leaves the outcome unknown, and an unknown outcome must be reported as pending rather than
-     * surfacing as an error the payer would retry. Only a refusal from the allowlist in
-     * {@see refused()} proves nothing was charged.
+     * The charge goes through a driver built without the event decorator. A charge the gateway
+     * gave no outcome for is not an exception: the driver returns it as pending with the outcome
+     * unknown, and it is stored like any other result. Every exception the driver still raises is
+     * caught on purpose: once the request may have reached the gateway, a failure leaves the
+     * outcome unknown, and an unknown outcome must be reported as pending rather than surfacing
+     * as an error the payer would retry. Only a refusal of the merchant's credentials or one from
+     * the allowlist in {@see refused()} proves nothing was charged.
      *
      * The one exception is a {@see PaymentVerificationException}: the gateway raises it before
      * any HTTP call when the stored 3-D Secure result is not proof for this transient token
@@ -441,29 +450,42 @@ final readonly class HostedFieldsCheckout
 
         $this->storeOutcome($session, $result, $answered, $unannounced);
         $this->cache->forget($this->payerAuthKey($session, $transientToken));
-        $this->reportChargeError($session, $result, $throwable);
+        $this->reportCharge($session, $result, $throwable);
         $this->announce($session, $result, $answered, $unannounced);
 
         return $result;
     }
 
     /**
-     * Log the error a charge raised, once its outcome is stored.
+     * Log what a charge leaves for an operator to act on, once its outcome is stored.
+     *
+     * A refusal of the merchant's own credentials (HTTP 401 or 403) is logged as an error: the
+     * gateway configuration must be fixed before any payment can go through. Any other error the
+     * charge raised is a warning, and so is a result the driver returned with no known outcome,
+     * which must be settled before another payment is taken for the order. A charge the driver
+     * answered with an outcome is not logged.
      *
      * @param  Throwable|null  $failure  The error the charge raised, or null when the driver returned a result.
      */
-    private function reportChargeError(HostedFieldsSession $session, PaymentResult $result, ?Throwable $failure): void
+    private function reportCharge(HostedFieldsSession $session, PaymentResult $result, ?Throwable $failure): void
     {
-        if (! $failure instanceof Throwable) {
+        $context = ['session' => $session->id, 'order' => $session->reference, 'status' => $result->status->value];
+
+        if ($failure instanceof GatewayRequestException && $failure->isMerchantCredentialFailure()) {
+            $this->report('error', 'gateway.hosted_fields.merchant_credentials_rejected', [...$context, 'exception' => $failure]);
+
             return;
         }
 
-        $this->report('warning', 'gateway.hosted_fields.charge_error', [
-            'session' => $session->id,
-            'order' => $session->reference,
-            'status' => $result->status->value,
-            'exception' => $failure,
-        ]);
+        if ($failure instanceof Throwable) {
+            $this->report('warning', 'gateway.hosted_fields.charge_error', [...$context, 'exception' => $failure]);
+
+            return;
+        }
+
+        if ($result->outcomeUnknown) {
+            $this->report('warning', 'gateway.hosted_fields.outcome_unknown', [...$context, 'transaction' => $result->transactionId]);
+        }
     }
 
     /**
@@ -511,6 +533,7 @@ final readonly class HostedFieldsCheckout
             'transactionId' => $result->transactionId,
             'code' => $result->code,
             'message' => $result->message,
+            'outcomeUnknown' => $result->outcomeUnknown,
             'answered' => $answered,
             'unannounced' => $unannounced,
         ], $this->outcomeTtl($session));
@@ -581,15 +604,26 @@ final readonly class HostedFieldsCheckout
     /**
      * The outcome a charge that threw stands for: failed when the gateway refused it, pending otherwise.
      *
+     * A refusal of the merchant's own credentials (HTTP 401 or 403) is failed with no code, so
+     * the payer is told only that the payment did not go through, never why the merchant's
+     * account was refused. Another refusal ({@see refused()}) is failed with the gateway's
+     * reason as its code. Anything else is pending with
+     * {@see PaymentResult::$outcomeUnknown} set, like a charge the driver itself returned with no
+     * known outcome.
+     *
      * The result carries no message, so nothing the gateway or the transport said can reach the
      * payer through it or through a replay: whoever shows it uses the status's own wording. The
      * detail stays on the server. The gateway's error body, when there is one, is the result's
      * `raw` payload, which the charge events carry and the stored outcome does not; the error
-     * itself is logged once the outcome is stored (see {@see reportChargeError()}).
+     * itself is logged once the outcome is stored (see {@see reportCharge()}).
      */
     private function unansweredCharge(Throwable $throwable): PaymentResult
     {
         $raw = $throwable instanceof GatewayRequestException ? $throwable->response : [];
+
+        if ($throwable instanceof GatewayRequestException && $throwable->isMerchantCredentialFailure()) {
+            return new PaymentResult(success: false, status: PaymentStatus::Failed, raw: $raw);
+        }
 
         if ($throwable instanceof GatewayRequestException && $this->refused($throwable)) {
             return new PaymentResult(
@@ -605,15 +639,17 @@ final readonly class HostedFieldsCheckout
             status: PaymentStatus::Pending,
             code: 'outcome_unknown',
             raw: $raw,
+            outcomeUnknown: true,
         );
     }
 
     /**
      * Whether the gateway's error answer proves it refused the charge without processing it.
      *
-     * An allowlist, so an unclear answer is never read as a refusal: HTTP 401, 403, 404, and 422,
-     * and a 400 unless its reason is a duplicate request. A duplicate request (or a 409) means the
-     * gateway already holds a request with this idempotency key, whose outcome is not known here.
+     * An allowlist, so an unclear answer is never read as a refusal: HTTP 404 and 422, and a 400
+     * unless its reason is a duplicate request. A duplicate request (or a 409) means the gateway
+     * already holds a request with this idempotency key, whose outcome is not known here. A 401
+     * or 403 is checked before this, as a refusal of the merchant's credentials.
      */
     private function refused(GatewayRequestException $exception): bool
     {
@@ -858,6 +894,7 @@ final readonly class HostedFieldsCheckout
             transactionId: Value::nullableString($stored['transactionId'] ?? null),
             code: Value::nullableString($stored['code'] ?? null),
             message: Value::nullableString($stored['message'] ?? null),
+            outcomeUnknown: ($stored['outcomeUnknown'] ?? false) === true,
         );
         $owed = Value::array($stored['unannounced'] ?? null);
         $unannounced = array_values(array_filter(

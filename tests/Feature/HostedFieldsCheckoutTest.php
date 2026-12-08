@@ -20,9 +20,11 @@ use Hyprpay\Payments\Domain\Result\PayerAuthResult;
 use Hyprpay\Payments\Domain\Result\PaymentResult;
 use Hyprpay\Payments\Domain\ValueObject\Money;
 use Hyprpay\Payments\Infrastructure\Events\RecordingEventDispatcher;
+use Hyprpay\Payments\Infrastructure\Events\RecordingPaymentEventListener;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsCheckout;
 use Hyprpay\Payments\Infrastructure\HostedFields\HostedFieldsTokens;
 use Hyprpay\Payments\Infrastructure\Http\FakeHttpClient;
+use Hyprpay\Payments\Tests\Support\InMemoryPaymentActivity;
 use Hyprpay\Payments\Tests\Support\MemoryLogger;
 use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\Repository;
@@ -635,7 +637,7 @@ it('refuses a second charge while the first is still running', function (): void
         ->and($http->charges)->toBe(1);
 });
 
-it('reports a charge whose answer was lost as pending, and replays it as pending', function (): void {
+it('reports a charge that raised an error the driver does not read as an outcome as pending, and replays it so', function (): void {
     $events = new RecordingEventDispatcher;
     $http = hostedFieldsChargeHook(static fn (): HttpResponse => throw new RuntimeException('Connection timed out'), new FakeHttpClient);
     $checkout = hostedFieldsCheckout($http, $events);
@@ -647,12 +649,107 @@ it('reports a charge whose answer was lost as pending, and replays it as pending
 
     expect($first->status)->toBe(PaymentStatus::Pending)
         ->and($first->success)->toBeFalse()
+        ->and($first->outcomeUnknown)->toBeTrue()
         ->and($first->code)->toBe('outcome_unknown')
         ->and($replay->status)->toBe(PaymentStatus::Pending)
+        ->and($replay->outcomeUnknown)->toBeTrue()
         ->and($http->charges)->toBe(1)
         ->and($charged)->toHaveCount(1)
         ->and($charged[0]->result->status)->toBe(PaymentStatus::Pending);
 });
+
+it('stores a charge the gateway gave no outcome for as pending, replays it so, and logs it', function (HttpResponse $answer): void {
+    $http = (new FakeHttpClient)->queue($answer);
+    $events = new RecordingEventDispatcher;
+    $logger = new MemoryLogger;
+    $checkout = hostedFieldsCheckout($http, $events, logger: $logger);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $first = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $replay = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $charged = hostedFieldsChargedEvents($events);
+
+    expect($first->status)->toBe(PaymentStatus::Pending)
+        ->and($first->success)->toBeFalse()
+        ->and($first->outcomeUnknown)->toBeTrue()
+        ->and($replay->status)->toBe(PaymentStatus::Pending)
+        ->and($replay->success)->toBeFalse()
+        ->and($replay->outcomeUnknown)->toBeTrue()
+        ->and(chargeCount($http))->toBe(1)
+        ->and(hostedFieldsEventCount($events->dispatched(), PaymentCharged::class))->toBe(1)
+        ->and($charged)->toHaveCount(1)
+        ->and($charged[0]->answered)->toBeTrue()
+        ->and($charged[0]->result->outcomeUnknown)->toBeTrue()
+        ->and($logger->records)->toHaveCount(1)
+        ->and($logger->records[0]['level'])->toBe('warning')
+        ->and($logger->records[0]['message'])->toBe('gateway.hosted_fields.outcome_unknown')
+        ->and($logger->records[0]['context'])->toMatchArray(['session' => 'session-1', 'order' => 'ORDER-1', 'status' => 'pending']);
+})->with([
+    'a gateway timeout' => fn (): HttpResponse => new HttpResponse(504, ''),
+    'a server error with no CyberSource status' => fn (): HttpResponse => new HttpResponse(502, '<html>Bad gateway</html>'),
+    'a processor timeout in the answer' => fn (): HttpResponse => new HttpResponse(201, (string) json_encode(['id' => 'txn-u', 'status' => 'SERVER_ERROR', 'errorInformation' => ['reason' => 'PROCESSOR_TIMEOUT']])),
+]);
+
+it('stores a charge refused for the merchant credentials as failed with no gateway code, and logs it as a configuration error', function (int $status, array $body): void {
+    $http = (new FakeHttpClient)->queueJson($body, $status);
+    $logger = new MemoryLogger;
+    $checkout = hostedFieldsCheckout($http, logger: $logger);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $first = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $replay = $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect($first->status)->toBe(PaymentStatus::Failed)
+        ->and($first->success)->toBeFalse()
+        ->and($first->outcomeUnknown)->toBeFalse()
+        ->and($first->code)->toBeNull()
+        ->and($first->message)->toBeNull()
+        ->and($replay->status)->toBe(PaymentStatus::Failed)
+        ->and($replay->code)->toBeNull()
+        ->and(chargeCount($http))->toBe(1)
+        ->and($logger->records)->toHaveCount(1)
+        ->and($logger->records[0]['level'])->toBe('error')
+        ->and($logger->records[0]['message'])->toBe('gateway.hosted_fields.merchant_credentials_rejected')
+        ->and($logger->records[0]['context'])->toMatchArray(['session' => 'session-1', 'order' => 'ORDER-1', 'status' => 'failed']);
+})->with([
+    'refused credentials' => [401, ['response' => ['rmsg' => 'Authentication Failed']]],
+    'missing permissions' => [403, ['status' => 'FORBIDDEN', 'reason' => 'NOT_AUTHORIZED', 'message' => 'The merchant is not enabled for this operation']],
+]);
+
+it('records one dashboard row per hosted fields charge, and marks the order paid only when money was taken', function (HttpResponse $answer, string $operation, PaymentStatus $status, bool $paid): void {
+    $activity = new InMemoryPaymentActivity;
+    $listener = new RecordingPaymentEventListener($activity);
+    $events = new class($listener) implements EventDispatcher
+    {
+        /**
+         * @param  RecordingPaymentEventListener  $listener  The dashboard recorder every event goes to.
+         */
+        public function __construct(private readonly RecordingPaymentEventListener $listener) {}
+
+        /**
+         * Hand the event to the dashboard recorder, as the host's event dispatcher would.
+         */
+        public function dispatch(PaymentEvent $event): void
+        {
+            $this->listener->handle($event);
+        }
+    };
+    $checkout = hostedFieldsCheckout((new FakeHttpClient)->queue($answer), $events);
+    $session = hostedFieldsSession(['requirePayerAuth' => false]);
+
+    $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+    $checkout->pay($session, fakeJwt(['jti' => 'card-1']));
+
+    expect($activity->records)->toHaveCount(1)
+        ->and($activity->records[0]->operation)->toBe($operation)
+        ->and($activity->records[0]->status)->toBe($status)
+        ->and($activity->records[0]->isPaid())->toBe($paid);
+})->with([
+    'an authorized charge' => [fn (): HttpResponse => new HttpResponse(201, (string) json_encode(['id' => 'txn-1', 'status' => 'AUTHORIZED'])), 'PaymentCharged', PaymentStatus::Authorized, true],
+    'a charge the gateway gave no outcome for' => [fn (): HttpResponse => new HttpResponse(504, ''), 'PaymentCharged', PaymentStatus::Pending, false],
+    'a charge refused with an error' => [fn (): HttpResponse => new HttpResponse(400, (string) json_encode(['status' => 'INVALID_REQUEST', 'reason' => 'MISSING_FIELD'])), 'HostedFieldsCharged', PaymentStatus::Failed, false],
+    'a charge whose error leaves the outcome unknown' => [fn (): HttpResponse => new HttpResponse(409, (string) json_encode(['status' => 'CONFLICT'])), 'HostedFieldsCharged', PaymentStatus::Pending, false],
+]);
 
 it('reports a server error from the gateway as pending, not failed', function (): void {
     $http = (new FakeHttpClient)->queueBody('{"reason":"SERVER_ERROR"}', 502);
